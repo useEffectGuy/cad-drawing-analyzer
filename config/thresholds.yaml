@@ -16,6 +16,9 @@ geometry:
   zero_area_m2: 0.000001
   min_room_area_m2: 0.5        # 小于此面积不作为房间
   angle_tolerance_deg: 0.5     # 平行/正交判定容差
+  arc_flattening_mm: 0.5       # 弧段离散化步长（带 bulge 多段线/椭圆/填充边界）
+  block_expand_max_depth: 4    # 块内几何展开的最大嵌套深度
+  catalog_row_height_ratio: 0.3 # 目录行聚类容差 = 字高 × 该比例（再受 cluster_y_tolerance_mm 上限约束）
 
 deduction:
   opening_min_area_m2: 0.3     # 单个洞口面积超过此值才扣减（墙/板）
@@ -45,6 +48,7 @@ pdf:
 
 pending:
   max_untraceable_ratio: 0.0   # 正式汇总中不可追溯数值的允许比例（0 = 零容忍）
+  unclassified_block_ratio: 0.5 # 未识别图层图元占比超过此值 → 阻断级提示（疑似未分层图纸）
 
 limits:
   max_entities_per_sheet: 200000

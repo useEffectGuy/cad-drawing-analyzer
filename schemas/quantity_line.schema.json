@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://tuzhitong.local/schemas/quantity_line.schema.json",
   "title": "QuantityLine（工程量行）",
-  "description": "L3 输出、L4 唯一输入。每个数值必须可追溯到图元或规则；无证据的数值只能是 PENDING，不得进入正式汇总。",
+  "description": "L3 可追溯工程量行，是材料换算的主输入；直接材料标注计数可独立引用 CIO 证据。每个数值必须可追溯到图纸或规则，无证据的数值只能标记 PENDING。",
   "type": "object",
   "required": [
     "line_id",
@@ -31,9 +31,9 @@
     "line_id": { "type": "string" },
     "label_chain": { "$ref": "label_chain.schema.json" },
     "project_code": {
-      "type": "string",
+      "type": ["string", "null"],
       "pattern": "^(\\d{9}|\\d{9}B\\d{3})$",
-      "description": "GB/T 50500 清单编码（9 位）或补充编码（9 位+B+3 位）"
+      "description": "GB/T 50500 清单编码（9 位）或补充编码；无权威映射时为 null，不得伪造"
     },
     "name": { "type": "string", "minLength": 1, "description": "清单项目名称" },
     "feature": {

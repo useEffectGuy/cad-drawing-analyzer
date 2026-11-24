@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from contracts import stamp, validate  # noqa: E402
 
 try:
     import yaml
@@ -118,6 +119,46 @@ class MaterialExtractor:
             "category_count": len(by_category),
             "by_category": summary,
         }
+def build_material_lines(result: dict, cio: dict) -> dict:
+    """生成 L4 直接标注计数行；没有换算依据时不得推算材料净用量。"""
+    category_map = {"保温": "保温材料"}
+    source_file = (cio.get("project_meta") or {}).get("source_file", "")
+    items = []
+    for category, info in (result.get("by_category") or {}).items():
+        details = info.get("items") or []
+        for spec_row in info.get("specs") or []:
+            spec = spec_row.get("spec", "")
+            related = [it for it in details if it.get("matched_text") == spec]
+            item = {
+                "material": category_map.get(category, category),
+                "spec": spec,
+                "unit": "个",
+                "quantity": spec_row.get("count", 0),
+                "derivation_path": ["CIO 文字标注", "材料词典匹配", "同规格标注计数"],
+                "basis": "COUNT",
+                "source_level": "DIRECT",
+                "formula": "按实体和同规格文本去重后的标注计数",
+                "conversion_factor": 1.0,
+                "evidence": [{
+                    "type": "MATERIAL_DICT",
+                    "ref": f"{it.get('entity_id', '')}:{spec}",
+                    "drawing_no": source_file,
+                } for it in related[:50]],
+                "notes": ["数量为文字标注次数，不等同于材料净用量"],
+            }
+            errors = validate(item, "material_line")
+            if errors:
+                raise RuntimeError(f"材料行契约校验失败（{category}/{spec}）：" + "；".join(errors[:3]))
+            items.append(item)
+    return stamp({
+        "schema": "tzp.material_lines/1.0",
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source": {"file": source_file},
+        "total": len(items),
+        "items": items,
+    }, "material_lines")
+
+
 # ---------------------------------------------------------------- Excel 导出
 def export_excel(result: dict, out_path: str):
     try:

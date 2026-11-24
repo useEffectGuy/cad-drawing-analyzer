@@ -9,9 +9,9 @@
            [--only catalog,wbs] [--skip tables]
            [--with-report] [--snap 50] [--pdf-scale 100] [--quiet | --verbose]
 功能:
-    1. standard：输入清点 → 格式归一 → 图纸目录 → 专业分类 → 工程量 → 表格 → WBS → 汇总
-    2. deep    ：输入清点 → 格式归一 → 体检 → CIO → 空间 → 工序 → 材料 → 审图
-    3. 断点续跑：work/.pipeline/manifest.json 记录输入与脚本指纹，命中即跳过
+    1. standard：清点 → 归一 → 目录 → 专业 → 量算/表格 → WBS → 标签链 → 工程量行 → 汇总
+    2. deep    ：清点 → 归一 → 体检 → CIO → 空间 → 工序 → 材料 → 审图（逐图隔离失败）
+    3. 断点续跑：manifest 记录输入、运行时代码、配置、规则、知识库、Schema 与依赖签名
     4. 汇总：work/summary.json（LLM 只读这一个文件）
 退出码:
     0 全部 ok/degraded；1 有 stage failed；2 致命（输入不存在、无 DWG 转换器等）
@@ -39,7 +39,7 @@ WARN_MAXLEN = 60
 
 STANDARD_STAGES = [
     "inventory", "normalize", "catalog", "classify",
-    "measure", "tables", "wbs", "aggregate",
+    "measure", "tables", "wbs", "labels", "quantity_lines", "aggregate",
 ]
 DEEP_STAGES = [
     "inventory", "normalize", "inspect", "cio",
@@ -51,10 +51,12 @@ STAGE_SCRIPTS = {
     "normalize": ["cad_convert.py"],
     "catalog": ["extract_catalog.py"],
     "classify": ["classify_discipline.py"],
-    "measure": ["measure_dxf.py"],
-    "tables": ["parse_tables.py", "measure_pdf.py"],
+    "measure": ["measure_dxf.py", "measure_pdf.py"],
+    "tables": ["parse_tables.py"],
     "wbs": ["map_wbs.py"],
-    "aggregate": ["aggregate.py"],
+    "labels": ["build_label_chain.py"],
+    "quantity_lines": ["build_quantity_lines.py"],
+    "aggregate": ["aggregate.py", "report_model.py"],
     "inspect": ["cad_inspect.py"],
     "cio": ["cad_cio.py"],
     "space": ["cad_space.py"],
@@ -88,6 +90,34 @@ def _sig(path: str) -> list:
         return [os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size)]
     except OSError:
         return [os.path.abspath(path), 0, 0]
+
+
+def _runtime_signature(root: str = ROOT_DIR) -> str:
+    """对全部运行时代码、配置和契约做内容哈希，供断点缓存统一失效。"""
+    h = hashlib.sha256()
+    files = []
+    for dirname, suffixes in (("scripts", {".py"}),
+                              ("config", {".yaml", ".yml"}),
+                              ("rules", {".yaml", ".yml"}),
+                              ("knowledge", {".yaml", ".yml"}),
+                              ("modules", {".py", ".yaml", ".yml", ".md"}),
+                              ("schemas", {".json"})):
+        base = os.path.join(root, dirname)
+        for current, dirs, names in os.walk(base):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in names:
+                if os.path.splitext(name)[1].lower() in suffixes:
+                    files.append(os.path.join(current, name))
+    requirements = os.path.join(root, "requirements.txt")
+    if os.path.isfile(requirements):
+        files.append(requirements)
+    for path in sorted(files):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        h.update(rel.encode("utf-8"))
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    return h.hexdigest()
 
 
 def _load_json(path: str):
@@ -150,6 +180,7 @@ class Ctx:
         self.tolerance = tolerance
         self.inv = {}
         self.input_sig = []
+        self.runtime_sig = _runtime_signature()
 
     def dxf_files(self) -> list:
         out = []
@@ -173,8 +204,8 @@ class Ctx:
     def base_of(self, path: str) -> str:
         return os.path.splitext(os.path.basename(path))[0]
 
-    def cio_path(self):
-        dxf = self.primary_dxf()
+    def cio_path(self, dxf: str = None):
+        dxf = dxf or self.primary_dxf()
         if not dxf:
             return None
         return os.path.join(self.work, f"{self.base_of(dxf)}_CIO.json")
@@ -256,45 +287,124 @@ def stage_classify(ctx: Ctx) -> dict:
     return _result(status, path, f"{len(res.get('disciplines', []))} 专业", warns)
 
 
+def _pdf_quantity_items(pdf_data: dict) -> list:
+    """把 PDF 原始矢量几何适配为 quantities 行，保留文件和页码证据。"""
+    items = []
+    for file_data in pdf_data.get("files", []):
+        if file_data.get("error"):
+            continue
+        totals = file_data.get("totals") or {}
+        source_file = file_data.get("file", "")
+        pages = [p.get("page") for p in file_data.get("pages", [])
+                 if p.get("channel") == "vector"]
+        evidence = {
+            "source_file": source_file,
+            "pages": pages,
+            "scale": file_data.get("scale", 1.0),
+        }
+        length_table = []
+        for layer, key in (("PDF_LINE", "line_length_m"),
+                           ("PDF_CURVE", "curve_length_m"),
+                           ("PDF_RECT_PERIM", "rect_perimeter_m")):
+            value = float(totals.get(key, 0.0) or 0.0)
+            if value > 0:
+                length_table.append({
+                    "layer": layer, "total_length_mm": round(value * 1000, 3),
+                    "total_length_m": round(value, 3), "unit": "m",
+                    "source": "PDF_VECTOR", "sources": [source_file],
+                    "evidence": evidence,
+                })
+        area_table = []
+        for layer, key in (("PDF_RECT", "rect_area_m2"),
+                           ("PDF_CURVE_FILL", "curve_area_m2")):
+            value = float(totals.get(key, 0.0) or 0.0)
+            if value > 0:
+                area_table.append({
+                    "layer": layer, "total_area_mm2": round(value * 1e6, 3),
+                    "total_area_m2": round(value, 3), "unit": "m²",
+                    "source": "PDF_VECTOR", "sources": [source_file],
+                    "evidence": evidence,
+                })
+        items.append({
+            "schema": "tzp.quantities/1.0",
+            "file": os.path.basename(source_file),
+            "block_table": [], "length_table": length_table, "area_table": area_table,
+            "summary": {
+                "block_types": 0, "block_total": 0,
+                "length_layers": len(length_table), "area_layers": len(area_table),
+            },
+        })
+    return items
+
+
 def _merge_quantities(items: list) -> dict:
-    """合并多张图纸的工程量（单张时原样返回）。"""
+    """合并 DXF/PDF 工程量；单图保留原始校准和排除项信息。"""
     if len(items) == 1:
-        return items[0][1]
-    blocks = {}
-    lengths = {}
-    areas = {}
-    for _, r in items:
-        for b in r.get("block_table", []):
+        return items[0]
+    blocks, lengths, areas = {}, {}, {}
+    pending, alerts = [], []
+    expanded = 0
+    for item in items:
+        source = item.get("file", "")
+        pending.extend(item.get("pending") or [])
+        alerts.extend(item.get("alerts") or [])
+        expanded += int((item.get("block_expansion") or {}).get("entities_expanded", 0) or 0)
+        for b in item.get("block_table", []):
             name = b.get("block_name", "")
             cur = blocks.setdefault(name, {
                 "block_name": name, "quantity": 0, "unit": b.get("unit", "个"),
-                "layers": {}, "specs": {},
+                "layers": {}, "specs": {}, "sources": [],
             })
             cur["quantity"] += b.get("quantity", 0)
+            cur["sources"].append(source)
             for k, v in (b.get("layers") or {}).items():
                 cur["layers"][k] = cur["layers"].get(k, 0) + v
             for k, v in (b.get("specs") or {}).items():
                 cur["specs"][k] = cur["specs"].get(k, 0) + v
-        for row in r.get("length_table", []):
-            lengths[row["layer"]] = lengths.get(row["layer"], 0) + row.get("total_length_mm", 0)
-        for row in r.get("area_table", []):
-            areas[row["layer"]] = areas.get(row["layer"], 0) + row.get("total_area_mm2", 0)
+        for table, merged, mm_key, m_key in (
+                (item.get("length_table", []), lengths, "total_length_mm", "total_length_m"),
+                (item.get("area_table", []), areas, "total_area_mm2", "total_area_m2")):
+            for row in table:
+                layer = row["layer"]
+                # PDF 同名图元跨文件不合并，避免来源文件和页码证据混杂。
+                key = (layer, source) if row.get("source") == "PDF_VECTOR" else layer
+                cur = merged.setdefault(key, {
+                    "layer": layer, mm_key: 0.0, "sources": [],
+                    **({"source": "PDF_VECTOR", "evidence": row.get("evidence")}
+                       if row.get("source") == "PDF_VECTOR" else {}),
+                })
+                cur[mm_key] += row.get(mm_key, row.get(m_key, 0.0) * (1000 if mm_key == "total_length_mm" else 1e6))
+                cur["sources"].append(source)
 
     block_table = sorted(blocks.values(), key=lambda x: -x["quantity"])
     length_table = [
-        {"layer": k, "total_length_mm": round(v, 3), "total_length_m": round(v / 1000, 3), "unit": "m"}
-        for k, v in sorted(lengths.items(), key=lambda x: -x[1]) if v > 0
+        {"layer": row["layer"], "total_length_mm": round(row["total_length_mm"], 3),
+         "total_length_m": round(row["total_length_mm"] / 1000, 3), "unit": "m",
+         "sources": row["sources"],
+         **({"source": row["source"], "evidence": row.get("evidence")}
+            if row.get("source") == "PDF_VECTOR" else {})}
+        for row in sorted(lengths.values(), key=lambda x: -x["total_length_mm"])
+        if row["total_length_mm"] > 0
     ]
     area_table = [
-        {"layer": k, "total_area_mm2": round(v, 3), "total_area_m2": round(v / 1e6, 3), "unit": "m²"}
-        for k, v in sorted(areas.items(), key=lambda x: -x[1]) if v > 0
+        {"layer": row["layer"], "total_area_mm2": round(row["total_area_mm2"], 3),
+         "total_area_m2": round(row["total_area_mm2"] / 1e6, 3), "unit": "m²",
+         "sources": row["sources"],
+         **({"source": row["source"], "evidence": row.get("evidence")}
+            if row.get("source") == "PDF_VECTOR" else {})}
+        for row in sorted(areas.values(), key=lambda x: -x["total_area_mm2"])
+        if row["total_area_mm2"] > 0
     ]
     return {
         "schema": "tzp.quantities/1.0",
         "file": f"{len(items)} 张图纸",
+        "source_summary": {"files": len(items)},
         "block_table": block_table,
         "length_table": length_table,
         "area_table": area_table,
+        "block_expansion": {"entities_expanded": expanded},
+        "pending": pending,
+        "alerts": list(dict.fromkeys(alerts)),
         "summary": {
             "block_types": len(block_table),
             "block_total": sum(b["quantity"] for b in block_table),
@@ -306,54 +416,72 @@ def _merge_quantities(items: list) -> dict:
 
 def stage_measure(ctx: Ctx) -> dict:
     from measure_dxf import measure_dxf
+    from measure_pdf import measure_pdfs
 
-    files = ctx.dxf_files()
-    if not files:
-        raise SkipStage("输入无 DXF")
-    items, warns = [], []
-    for p in files:
+    dxfs = ctx.dxf_files()
+    pdfs = ctx.pdf_files()
+    if not dxfs and not pdfs:
+        raise SkipStage("输入无 DXF/PDF")
+    items, warns, outputs = [], [], []
+    for path in dxfs:
         try:
-            items.append((p, measure_dxf(p)))
+            items.append(measure_dxf(path))
         except Exception as e:
-            warns.append(_warn(f"{os.path.basename(p)} 失败: {e}"))
+            warns.append(_warn(f"{os.path.basename(path)} 失败: {e}"))
+
+    pdf_data = None
+    if pdfs:
+        pdf_data = measure_pdfs(pdfs, ctx.pdf_scale)
+        pdf_path = os.path.join(ctx.work, "pdf_quantities.json")
+        _dump_json(pdf_data, pdf_path)
+        outputs.append(pdf_path)
+        pdf_items = _pdf_quantity_items(pdf_data)
+        items.extend(pdf_items)
+        warns.extend(_warn(e) for e in pdf_data.get("errors", []))
+        scanned = pdf_data.get("totals", {}).get("scanned_pages", 0)
+        if scanned:
+            warns.append(_warn(f"{scanned} 页为扫描件，几何量算跳过（建议视觉识别）"))
+        if pdf_items:
+            warns.append("PDF 几何按 LINE/CURVE/RECT 类型汇总，语义专业与扣减关系需复核")
+
     if not items:
         return _result("failed", None, "全部图纸量算失败", warns)
     merged = _merge_quantities(items)
+    if pdf_data is not None:
+        merged["pdf"] = {
+            "totals": pdf_data.get("totals") or {},
+            "errors": pdf_data.get("errors") or [],
+        }
+    for alert in merged.get("alerts") or []:
+        warns.append(_warn(alert))
     path = os.path.join(ctx.work, "quantities.json")
     _dump_json(merged, path)
+    outputs.insert(0, path)
     s = merged["summary"]
     status = "degraded" if warns else "ok"
     return _result(status, path,
-                   f"{s['block_types']} 类构件 / {s['block_total']} 个", warns)
+                   f"{len(dxfs)} DXF / {len(pdfs)} PDF；"
+                   f"{s['block_types']} 类构件 / {s['block_total']} 个",
+                   warns, outputs=outputs, data=merged)
 
 
 def stage_tables(ctx: Ctx) -> dict:
-    from measure_pdf import measure_pdfs
     from parse_tables import parse_pdf_tables
 
     pdfs = ctx.pdf_files()
     if not pdfs:
         raise SkipStage("输入无 PDF")
-    tables = []
-    for p in pdfs:
-        tables.extend(parse_pdf_tables(p))
+    tables, warns = [], []
+    for path in pdfs:
+        try:
+            tables.extend(parse_pdf_tables(path))
+        except Exception as e:
+            warns.append(_warn(f"{os.path.basename(path)} 表格提取失败: {e}"))
     path = os.path.join(ctx.work, "tables.json")
     _dump_json(tables, path)
-
-    # PDF 矢量几何量算：独立产物，不改 tables.json 结构
-    geo = measure_pdfs(pdfs, ctx.pdf_scale)
-    geo_path = os.path.join(ctx.work, "pdf_quantities.json")
-    _dump_json(geo, geo_path)
-
-    t = geo.get("totals", {})
-    warns = [_warn(e) for e in geo.get("errors", [])]
-    scanned = t.get("scanned_pages", 0)
-    if scanned:
-        warns.append(_warn(f"{scanned} 页为扫描件，几何量算跳过（建议视觉识别）"))
-    status = "degraded" if warns else "ok"
-    summary = (f"{len(tables)} 个表 / 线条 {t.get('line_count', 0)} 条"
-               f" / 矩形 {t.get('rect_count', 0)} 个")
-    return _result(status, path, summary, warns, outputs=[path, geo_path])
+    return _result("degraded" if warns else "ok", path,
+                   f"{len(tables)} 个表", warns, outputs=[path],
+                   data={"schema": "tzp.tables/1.0", "tables": tables})
 
 
 def stage_wbs(ctx: Ctx) -> dict:
@@ -368,6 +496,24 @@ def stage_wbs(ctx: Ctx) -> dict:
     path = os.path.join(ctx.work, "wbs.json")
     _dump_json(wbs, path)
     return _result("ok", path, f"{wbs.get('division_count', 0)} 个分部")
+
+
+def stage_labels(ctx: Ctx) -> dict:
+    from build_label_chain import build_label_chains
+
+    path = os.path.join(ctx.work, "label_chains.json")
+    bundle = build_label_chains(ctx.work)
+    _dump_json(bundle, path)
+    return _result("ok", path, f"{bundle.get('total', 0)} 条标签链", data=bundle)
+
+
+def stage_quantity_lines(ctx: Ctx) -> dict:
+    from build_quantity_lines import build_quantity_lines
+
+    path = os.path.join(ctx.work, "quantity_lines.json")
+    bundle = build_quantity_lines(ctx.work)
+    _dump_json(bundle, path)
+    return _result("ok", path, f"{bundle.get('total', 0)} 条可追溯工程量行", data=bundle)
 
 
 def stage_aggregate(ctx: Ctx) -> dict:
@@ -418,24 +564,66 @@ def assemble_report_bundle(work: str) -> dict:
 
 
 # ---------------------------------------------------------------- deep 链
-def _require_dxf(ctx: Ctx) -> str:
-    dxf = ctx.primary_dxf()
-    if not dxf:
+def _require_dxf(ctx: Ctx) -> list:
+    dxfs = ctx.dxf_files()
+    if not dxfs:
         raise SkipStage("输入无 DXF")
-    return dxf
+    return dxfs
 
 
-def _require_cio(ctx: Ctx) -> str:
-    path = ctx.cio_path()
+def _require_cio(ctx: Ctx, dxf: str) -> str:
+    path = ctx.cio_path(dxf)
     if not path or not os.path.isfile(path):
         raise SkipStage("上游 CIO 缺失")
     return path
 
 
-def deep_inspect(ctx: Ctx) -> dict:
+def _run_per_dxf(ctx: Ctx, worker) -> dict:
+    """逐图执行 deep 阶段；多图隔离失败，单图保持原返回结构。"""
+    dxfs = _require_dxf(ctx)
+    records, outputs, warnings, summaries = [], [], [], []
+    for dxf in dxfs:
+        base = ctx.base_of(dxf)
+        try:
+            res = worker(ctx, dxf)
+        except SkipStage as e:
+            if len(dxfs) == 1:
+                raise
+            warnings.append(_warn(f"{base}: {e}"))
+            records.append({"drawing": dxf, "status": "skipped",
+                            "summary": str(e), "outputs": [], "data": None})
+            continue
+        except Exception as e:
+            if len(dxfs) == 1:
+                raise
+            warnings.append(_warn(f"{base} 失败: {e}"))
+            records.append({"drawing": dxf, "status": "failed",
+                            "summary": _warn(e), "outputs": [], "data": None})
+            continue
+        records.append({"drawing": dxf, "status": res["status"],
+                        "summary": res.get("summary", ""),
+                        "outputs": res.get("outputs", []), "data": res.get("data")})
+        outputs.extend(res.get("outputs", []))
+        summaries.append(f"{base}: {res.get('summary', '')}")
+        if len(dxfs) == 1:
+            return res
+
+    succeeded = [r for r in records if r["status"] in ("ok", "degraded")]
+    if not succeeded:
+        if any(r["status"] == "failed" for r in records):
+            return _result("failed", None, "全部图纸处理失败", warnings, data={"items": records})
+        raise SkipStage("全部图纸上游 CIO 缺失")
+    data = {"schema": "tzp.deep_stage/1.0", "total": len(dxfs),
+            "succeeded": len(succeeded), "items": records}
+    summary = f"{len(succeeded)}/{len(dxfs)} 张；" + "；".join(summaries[:3])
+    return _result("degraded" if warnings else "ok",
+                   outputs[0] if outputs else None, summary, warnings,
+                   outputs=outputs, data=data)
+
+
+def _deep_inspect_one(ctx: Ctx, dxf: str) -> dict:
     import cad_inspect
 
-    dxf = _require_dxf(ctx)
     data = cad_inspect.inspect_dxf(dxf, ctx.work, as_json=True)
     base = ctx.base_of(dxf)
     md = os.path.join(ctx.work, f"{base}_分析报告.md")
@@ -444,11 +632,16 @@ def deep_inspect(ctx: Ctx) -> dict:
     return _result("ok", js, f"模型空间实体 {ent}", outputs=[js, md], data=data)
 
 
-def deep_cio(ctx: Ctx) -> dict:
-    from cad_cio import CioConverter
+def deep_inspect(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_inspect_one)
 
-    dxf = _require_dxf(ctx)
+
+def _deep_cio_one(ctx: Ctx, dxf: str) -> dict:
+    from cad_cio import CioConverter
+    from contracts import assert_valid
+
     cio = CioConverter(dxf, None).convert()
+    assert_valid(cio, "cio")
     path = os.path.join(ctx.work, f"{ctx.base_of(dxf)}_CIO.json")
     _dump_json(cio, path)
     pm = cio.get("project_meta", {})
@@ -457,12 +650,15 @@ def deep_cio(ctx: Ctx) -> dict:
                    data=cio)
 
 
-def deep_space(ctx: Ctx) -> dict:
+def deep_cio(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_cio_one)
+
+
+def _deep_space_one(ctx: Ctx, dxf: str) -> dict:
     import ezdxf
 
     from cad_space import ElevationParser, FrameDetector, SpaceDetector, write_space_md
 
-    dxf = _require_dxf(ctx)
     doc = ezdxf.readfile(dxf)
     frame = FrameDetector(doc).detect()
     sd = SpaceDetector(doc, ctx.snap)
@@ -487,10 +683,14 @@ def deep_space(ctx: Ctx) -> dict:
                    outputs=[path, md], data=result)
 
 
-def deep_process(ctx: Ctx) -> dict:
+def deep_space(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_space_one)
+
+
+def _deep_process_one(ctx: Ctx, dxf: str) -> dict:
     from cad_process import ProcessEngine, write_process_md
 
-    cio_path = _require_cio(ctx)
+    cio_path = _require_cio(ctx, dxf)
     cio = _load_json(cio_path)
     engine = ProcessEngine(_rule("process_rules.yaml"))
     result = engine.run(cio)
@@ -503,25 +703,36 @@ def deep_process(ctx: Ctx) -> dict:
                    outputs=[path, md], data=result)
 
 
-def deep_material(ctx: Ctx) -> dict:
-    from cad_material import MaterialExtractor, write_material_md
+def deep_process(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_process_one)
 
-    cio_path = _require_cio(ctx)
+
+def _deep_material_one(ctx: Ctx, dxf: str) -> dict:
+    from cad_material import MaterialExtractor, build_material_lines, write_material_md
+
+    cio_path = _require_cio(ctx, dxf)
     cio = _load_json(cio_path)
     result = MaterialExtractor(_rule("material_dict.yaml")).extract(cio)
+    material_lines = build_material_lines(result, cio)
     base = ctx.base_of(cio_path)
     md = os.path.join(ctx.work, f"{base}_材料识别报告.md")
     write_material_md(result, cio, md)
     path = os.path.join(ctx.work, f"{base}_材料识别数据.json")
+    lines_path = os.path.join(ctx.work, f"{base}_材料行.json")
     _dump_json(result, path)
+    _dump_json(material_lines, lines_path)
     return _result("ok", path, f"{result.get('category_count', 0)} 个类别",
-                   outputs=[path, md], data=result)
+                   outputs=[path, md, lines_path], data=result)
 
 
-def deep_rules(ctx: Ctx) -> dict:
+def deep_material(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_material_one)
+
+
+def _deep_rules_one(ctx: Ctx, dxf: str) -> dict:
     from cad_rules import RuleEngine, write_rules_md
 
-    cio_path = _require_cio(ctx)
+    cio_path = _require_cio(ctx, dxf)
     cio = _load_json(cio_path)
     engine = RuleEngine(_rule("default_rules.yaml"), enable_cross_discipline=False)
     result = engine.run(cio)
@@ -536,6 +747,10 @@ def deep_rules(ctx: Ctx) -> dict:
                    outputs=[path, md], data=result)
 
 
+def deep_rules(ctx: Ctx) -> dict:
+    return _run_per_dxf(ctx, _deep_rules_one)
+
+
 STAGE_FUNCS = {
     "inventory": stage_inventory,
     "normalize": stage_normalize,
@@ -544,6 +759,8 @@ STAGE_FUNCS = {
     "measure": stage_measure,
     "tables": stage_tables,
     "wbs": stage_wbs,
+    "labels": stage_labels,
+    "quantity_lines": stage_quantity_lines,
     "aggregate": stage_aggregate,
     "inspect": deep_inspect,
     "cio": deep_cio,
@@ -556,10 +773,12 @@ STAGE_FUNCS = {
 
 # ---------------------------------------------------------------- 调度
 def _stage_fp(ctx: Ctx, sid: str) -> str:
-    parts = [ctx.input_sig, sid, round(float(ctx.snap), 3),
-             round(float(ctx.pdf_scale), 3),
+    parts = [ctx.input_sig, sid, ctx.runtime_sig,
+             {"snap": round(float(ctx.snap), 3),
+              "pdf_scale": round(float(ctx.pdf_scale), 3),
+              "dpi": ctx.dpi, "tolerance": ctx.tolerance},
              [_sig(_script(s)) for s in STAGE_SCRIPTS.get(sid, [])]]
-    return hashlib.sha1(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _hydrate(ctx: Ctx, sid: str):
@@ -662,6 +881,7 @@ def run_pipeline(input_path: str, work: str, profile: str = "standard",
     manifest_path = os.path.join(work, ".pipeline", "manifest.json")
     manifest = _load_json(manifest_path) or {"schema": MANIFEST_SCHEMA, "stages": {}}
     ctx = Ctx(input_path, work, snap, pdf_scale, dpi, tolerance)
+    manifest["runtime_signature"] = ctx.runtime_sig
 
     stage_results = {}
     failed = []
@@ -688,7 +908,9 @@ def run_pipeline(input_path: str, work: str, profile: str = "standard",
     deliverables = {}
     for key, name in (("excel", "工程量汇总统计.xlsx"),
                       ("report", "分析报告.md"),
-                      ("catalog", "catalog.json")):
+                      ("catalog", "catalog.json"),
+                      ("label_chains", "label_chains.json"),
+                      ("quantity_lines", "quantity_lines.json")):
         p = os.path.join(work, name)
         if os.path.isfile(p):
             deliverables[key] = p
@@ -716,11 +938,6 @@ def run_pipeline(input_path: str, work: str, profile: str = "standard",
                       f"{report_bundle.get('report_status', '')}")
             else:
                 print(f"[--] report     跳过：{report_bundle.get('reason', '')}")
-    deep_ids = {s for s in DEEP_STAGES if s not in ("inventory", "normalize")}
-    n_dxf = len(ctx.dxf_files())
-    if n_dxf > 1 and any(s in order for s in deep_ids) and len(warnings) < MAX_WARNINGS:
-        warnings.insert(0, _warn(f"deep 仅处理首张图纸（共 {n_dxf} 张）"))
-
     summary = {
         "schema": SUMMARY_SCHEMA,
         "generated_at": _now_iso(),
@@ -766,7 +983,7 @@ DEEP_LABELS = [
 
 
 def run_deep(dxf: str, work_dir: str, isolation: bool = False) -> dict:
-    """跑完整分析流水线，返回 {base, steps, data}（与旧 doc_report.run_pipeline 一致）。"""
+    """跑单图 deep 链，返回 {base, work_dir, steps, data}，保持旧字段兼容。"""
     if isolation:
         return _run_deep_isolated(dxf, work_dir)
     os.makedirs(work_dir, exist_ok=True)
@@ -775,7 +992,8 @@ def run_deep(dxf: str, work_dir: str, isolation: bool = False) -> dict:
     dxf = ensure_dxf(dxf)
     ctx = Ctx(dxf, work_dir)
     ctx.inv = {"items": [{"path": dxf, "format": "dxf"}]}
-    result = {"base": ctx.base_of(dxf), "steps": {}, "data": {}}
+    result = {"base": ctx.base_of(dxf), "work_dir": os.path.abspath(work_dir),
+              "steps": {}, "data": {}}
     sink = io.StringIO()
     for sid, label in DEEP_LABELS:
         try:
@@ -794,7 +1012,8 @@ def _run_deep_isolated(dxf: str, work_dir: str) -> dict:
     """原 subprocess 隔离实现（--isolation 时保留）。"""
     os.makedirs(work_dir, exist_ok=True)
     base = os.path.splitext(os.path.basename(dxf))[0]
-    result = {"base": base, "steps": {}, "data": {}}
+    result = {"base": base, "work_dir": os.path.abspath(work_dir),
+              "steps": {}, "data": {}}
 
     def run(script, args):
         cmd = [sys.executable, os.path.join(SCRIPT_DIR, script)] + args

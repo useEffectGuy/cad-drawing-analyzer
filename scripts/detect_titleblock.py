@@ -27,7 +27,9 @@ except ImportError:
 
 # 图号正则：建施-01、结施-03、水施-02、JS-01、建施01 等
 DRAWING_NO_PATTERN = re.compile(
-    r"(建施|结施|水施|暖施|电施|设施|装施|总图|JS|GS|SS|NS|DS|FS|ZS)[\-]?\d{1,3}",
+    r"(?<![\u4e00-\u9fa5A-Za-z])"
+    r"(?:建施|结施|水施|暖施|电施|设施|装施|总图|JS|GS|SS|NS|DS|FS|ZS"
+    r"|[建结水暖电施装总])[-－]?\d{1,3}",
     re.IGNORECASE,
 )
 # 比例正则：1:100、1:50、1:200

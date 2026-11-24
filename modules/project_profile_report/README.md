@@ -12,7 +12,9 @@ Project Profile & Report，简称 PPR。是「图智通」现有 Skill 的可插
 | 位置 | 现有流水线之后，作为可选后处理模块运行 |
 
 ```text
-图纸接入 → 图纸解析 → 工程量提取
+图纸接入 → 图纸解析 → 工程量/逐图 deep 产物
+                         ↓
+        report_model.py：统一装载与跨图材料汇总
                          ↓
         PPR：概况抽取 + 报告组装（本模块）
                          ↓
@@ -58,7 +60,7 @@ enable_project_profile_report: true
 
 - `false` 时：`profile_extractor` 打印提示并以 0 退出、不写文件；
   `report_assembler` 返回 `{"enabled": false, "files": []}` 且不创建目录。
-- 现有 `run_pipeline.py` 未接入本模块，关闭开关时既有产物与测试完全不受影响。
+- `run_pipeline.py --with-report` 已在流水线末尾接入本模块；不带该参数时不会组装报告包。关闭开关时 summary 记录跳过原因，既有图纸与工程量产物不受影响。
 - 函数调用同时兼容 `enable_project_profile_report: false` 与 `enabled: false` 两种写法。
 
 ## 配置
@@ -92,8 +94,10 @@ missing = check_missing_items(profile)
 result = assemble_project_report(profile, sources, out_dir="work/report_bundle")
 ```
 
-`existing_extraction_result` 为只读字典，支持键：
-`catalog`、`quantities`、`wbs`、`inventory`、`texts`、`materials`、`project_metas`、`work_dir`。
+`existing_extraction_result` 为只读字典。`load_work_sources()` 返回统一模型及以下视图：
+`report_model`、`catalog`、`quantities`、`wbs`、`label_chains`、`quantity_lines`、`materials`、`materials_by_drawing`、`material_lines_by_drawing`、`drawings`、`inventory`、`texts`、`project_metas`、`files`、`work_dir`。
+
+其中 `materials` 是跨图标注次数汇总，`materials_by_drawing` 和 `material_lines_by_drawing` 保留逐图来源；汇总明细附加 `drawing` 字段，不会互相覆盖。
 
 ## 输入产物依赖
 
@@ -102,10 +106,12 @@ result = assemble_project_report(profile, sources, out_dir="work/report_bundle")
 | `catalog_classified.json` / `catalog.json` | 是 | 图纸张数、专业范围 |
 | `quantities.json` | 建议 | 工程量汇总与附表 |
 | `wbs.json` | 否 | 报告附录引用 |
+| `label_chains.json` / `quantity_lines.json` | 否 | 统一报告模型中的 L2/L3 视图 |
 | `inventory.json` | 否 | 来源文件统计 |
 | `texts.json` | 否 | 外部汇总文本，格式 `{"texts":[{text, source:{type, ref}}]}` |
 | `*_CIO.json` | 否 | 图签与 CIO 文本；`layer_role=FRAME` 记为 `TITLE_BLOCK` |
-| `*_材料识别数据.json` | 否 | 材料设备汇总章节 |
+| `*_CIO_材料识别数据.json` | 否 | 逐图读取并跨图汇总，供材料设备汇总章节使用 |
+| `*_CIO_材料行.json` | 否 | 逐图 L4 `COUNT` 材料行；标注次数不等同材料净用量 |
 
 ## 测试
 
@@ -114,7 +120,8 @@ python tests/smoke_test.py
 ```
 
 覆盖：概况字段来源/置信度、缺项与低置信度清单、报告包文件完整性、
-章节与免责声明、原有 `quantities.json` 未被修改、模块开关关闭不写文件。
+章节与免责声明、原有 `quantities.json` 未被修改、模块开关关闭不写文件，
+以及统一报告模型装载、多图材料跨图汇总且逐图数据不覆盖。完整回归共 44 条测试。
 
 ## 验收对应
 

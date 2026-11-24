@@ -144,34 +144,35 @@ def _scan_cio(work_dir: str, names: list) -> tuple[list, list]:
 
 
 def load_work_sources(work_dir: str) -> dict:
-    """读取现有 Skill 产物，聚合成概况抽取的输入。"""
+    """通过统一报告模型读取现有产物，并补充 PPR 专用文本来源。"""
     work_dir = os.path.abspath(work_dir)
     names = sorted(os.listdir(work_dir)) if os.path.isdir(work_dir) else []
+    script_dir = os.path.join(ROOT_DIR, "scripts")
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from report_model import load_report_model
 
-    catalog = _load_json(os.path.join(work_dir, "catalog_classified.json"))
-    if not catalog:
-        catalog = _load_json(os.path.join(work_dir, "catalog.json"))
-
+    model = load_report_model(work_dir)
     texts_path = os.path.join(work_dir, "texts.json")
     texts = _normalize_texts(_load_json(texts_path)) if os.path.isfile(texts_path) else []
-
     cio_texts, metas = _scan_cio(work_dir, names)
     texts.extend(cio_texts)
-
-    materials = {}
-    for name in names:
-        if "材料识别数据" in name and name.endswith(".json"):
-            materials = _load_json(os.path.join(work_dir, name)) or materials
 
     return {
         "work_dir": work_dir,
         "files": [n for n in names if os.path.isfile(os.path.join(work_dir, n))],
-        "catalog": catalog,
-        "quantities": _load_json(os.path.join(work_dir, "quantities.json")),
-        "wbs": _load_json(os.path.join(work_dir, "wbs.json")),
+        "report_model": model,
+        "catalog": model["catalog"],
+        "quantities": model["quantities"],
+        "wbs": model["wbs"],
+        "label_chains": model["label_chains"],
+        "quantity_lines": model["quantity_lines"],
+        "materials": model["materials"],
+        "materials_by_drawing": model["materials_by_drawing"],
+        "material_lines_by_drawing": model["material_lines_by_drawing"],
+        "drawings": model["drawings"],
         "inventory": _load_json(os.path.join(work_dir, "inventory.json")),
         "texts": texts,
-        "materials": materials,
         "project_metas": metas,
     }
 

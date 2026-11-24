@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -49,8 +50,33 @@ def load(path: str):
         return json.load(f)
 
 
+def build_vector_pdf(path: str) -> str:
+    """构造真正的矢量 PDF（文字 > 20 字符 + 直线/矩形/填充曲线），用于 PDF 通道回归。
+
+    matplotlib 预览 PDF 的文字会被转成字形轮廓，pdfplumber 只能读到个位数字符，
+    会被判为扫描件；矢量通道必须用带文本层的 PDF 验证。
+    """
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    c = canvas.Canvas(path, pagesize=A4)
+    c.setFont("Helvetica", 10)
+    c.drawString(40, 800, "Plan A3 1:100 No.JS-01 Structural Plan Sheet 3")
+    c.line(40, 700, 540, 700)
+    c.line(40, 650, 540, 650)
+    c.rect(60, 400, 200, 150)
+    c.rect(300, 400, 150, 120)
+    p = c.beginPath()
+    p.moveTo(100, 200)
+    p.curveTo(150, 260, 250, 260, 300, 200)
+    c.drawPath(p, stroke=1, fill=1)
+    c.showPage()
+    c.save()
+    return path
+
+
 class SmokeTest(unittest.TestCase):
-    """29 条端到端断言：清点 → 目录 → 专业 → 量算 → WBS → 汇总 → 流水线 + 深链 + resume + quiet + PDF 量算 + YAML 缺失 + 文档一致性 + PPR + 标签链 + 报告交付。"""
+    """44 条端到端断言：主链、深链、缓存、契约、PDF/多图、报告模型与几何量算。"""
 
     @classmethod
     def setUpClass(cls):
@@ -70,7 +96,10 @@ class SmokeTest(unittest.TestCase):
         cls.summary_json = os.path.join(cls.pipeline_work, "summary.json")
         cls.quantity_dxf = build_quantity(os.path.join(cls.tmp, "quantity.dxf"))
         cls.quantity_golden_json = os.path.join(cls.tmp, "quantity_golden_q.json")
+        cls.pdf = os.path.join(cls.tmp, "mini_rendered.pdf")
+        cls.vector_pdf = build_vector_pdf(os.path.join(cls.tmp, "vector.pdf"))
 
+        cls._ok("cad_render.py", cls.dxf, "--out", cls.pdf)
         cls._ok("inspect_dxf.py", "--inventory", cls.tmp, "--out", cls.inventory_json)
         cls._ok("extract_catalog.py", cls.dxf, "--out", cls.catalog_json)
         cls._ok("classify_discipline.py", cls.catalog_json, "--out", cls.classified_json)
@@ -167,10 +196,8 @@ class SmokeTest(unittest.TestCase):
 
     def test_12_measure_pdf_vector(self):
         """matplotlib 渲染 PDF 后 measure_pdf 能读取 page 统计"""
-        pdf_path = os.path.join(self.tmp, "mini_rendered.pdf")
-        self._ok("cad_render.py", self.dxf, "--out", pdf_path)
         pdf_json = os.path.join(self.tmp, "pdf_q.json")
-        self._ok("measure_pdf.py", pdf_path, "--out", pdf_json)
+        self._ok("measure_pdf.py", self.pdf, "--out", pdf_json)
         data = load(pdf_json)
         totals = data["totals"]
         self.assertEqual(totals["pages"], 1)
@@ -256,6 +283,8 @@ class SmokeTest(unittest.TestCase):
             (self.catalog_json, "tzp.catalog/1.0"),
             (self.quantity_json, "tzp.quantities/1.0"),
             (self.wbs_json, "tzp.wbs/1.0"),
+            (os.path.join(self.pipeline_work, "label_chains.json"), "tzp.label_chains/1.0"),
+            (os.path.join(self.pipeline_work, "quantity_lines.json"), "tzp.quantity_lines/1.0"),
             (self.summary_json, "tzp.pipeline.summary/1.0"),
         )
         for path, expected in cases:
@@ -579,7 +608,7 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("不替代正式预算", report)
 
     def test_29_pipeline_default_no_report(self):
-        """不带 --with-report：不生成报告包，交付物清单与既有产物保持不变"""
+        """不带 --with-report：不生成 PPR，standard 契约交付物登记完整"""
         self.assertFalse(
             os.path.exists(os.path.join(self.pipeline_work, "report_bundle")),
             "默认流水线不得生成 report_bundle")
@@ -588,11 +617,373 @@ class SmokeTest(unittest.TestCase):
         self.assertNotIn("report_bundle", summary)
         self.assertNotIn("report_bundle", summary["deliverables"])
         self.assertEqual(
-            sorted(summary["deliverables"]), ["catalog", "excel", "report"])
-        for name in ("工程量汇总统计.xlsx", "分析报告.md", "catalog.json"):
+            sorted(summary["deliverables"]),
+            ["catalog", "excel", "label_chains", "quantity_lines", "report"])
+        for name in ("工程量汇总统计.xlsx", "分析报告.md", "catalog.json",
+                     "label_chains.json", "quantity_lines.json"):
             self.assertTrue(
                 os.path.isfile(os.path.join(self.pipeline_work, name)),
                 f"既有交付物 {name} 不应缺失")
+
+
+    # ---- 统一量算、多图与报告模型追加 8 条 ----
+
+    def test_30_pdf_only_standard_pipeline(self):
+        """PDF-only 几何量算进入 quantities/WBS/L2/L3/Excel/Markdown"""
+        work = os.path.join(self.tmp, "pdf_only_work")
+        self._ok("run_pipeline.py", self.vector_pdf, "--work", work,
+                 "--profile", "standard", "--quiet")
+        summary = load(os.path.join(work, "summary.json"))
+        self.assertEqual(summary["failed"], [])
+        quantities = load(os.path.join(work, "quantities.json"))
+        rows = quantities["length_table"] + quantities["area_table"]
+        self.assertTrue(rows)
+        self.assertTrue(all(row.get("source") == "PDF_VECTOR" for row in rows))
+        self.assertTrue(all(row.get("evidence", {}).get("pages") for row in rows))
+        self.assertGreater(load(os.path.join(work, "wbs.json"))["division_count"], 0)
+        self.assertGreater(load(os.path.join(work, "label_chains.json"))["total"], 0)
+        self.assertGreater(load(os.path.join(work, "quantity_lines.json"))["total"], 0)
+        for name in ("工程量汇总统计.xlsx", "分析报告.md"):
+            self.assertTrue(os.path.isfile(os.path.join(work, name)))
+
+    def test_31_mixed_dxf_pdf_quantities(self):
+        """DXF/PDF 混合输入统一合并，PDF 证据不与 DXF 图层混合"""
+        source = os.path.join(self.tmp, "mixed_input")
+        os.makedirs(source, exist_ok=True)
+        shutil.copyfile(self.dxf, os.path.join(source, "mixed.dxf"))
+        shutil.copyfile(self.vector_pdf, os.path.join(source, "混合平面图.pdf"))
+        work = os.path.join(self.tmp, "mixed_work")
+        self._ok("run_pipeline.py", source, "--work", work,
+                 "--profile", "standard", "--quiet")
+        quantities = load(os.path.join(work, "quantities.json"))
+        self.assertEqual(quantities["source_summary"]["files"], 2)
+        pdf_rows = [row for row in quantities["length_table"] + quantities["area_table"]
+                    if row.get("source") == "PDF_VECTOR"]
+        self.assertTrue(pdf_rows)
+        self.assertTrue(all(row.get("sources") for row in pdf_rows))
+        self.assertTrue(os.path.isfile(os.path.join(work, "pdf_quantities.json")))
+
+    def test_32_runtime_signature_tracks_all_inputs(self):
+        """运行代码、配置、规则、Schema 与依赖变化都会改变缓存签名"""
+        from run_pipeline import _runtime_signature
+
+        root = os.path.join(self.tmp, "signature_root")
+        paths = {}
+        for folder, name in (("scripts", "a.py"), ("config", "a.yaml"),
+                             ("rules", "a.yaml"), ("knowledge", "a.yaml"),
+                             ("modules", "a.py"), ("schemas", "a.json")):
+            folder_path = os.path.join(root, folder)
+            os.makedirs(folder_path, exist_ok=True)
+            path = os.path.join(folder_path, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("initial")
+            paths[folder] = path
+        requirements = os.path.join(root, "requirements.txt")
+        with open(requirements, "w", encoding="utf-8") as f:
+            f.write("ezdxf")
+        paths["requirements"] = requirements
+
+        previous = _runtime_signature(root)
+        for key, path in paths.items():
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\nchanged")
+            current = _runtime_signature(root)
+            self.assertNotEqual(previous, current, f"{key} 变化未使缓存失效")
+            previous = current
+
+    def test_33_deep_multi_drawing_and_failure_isolation(self):
+        """deep 六阶段逐图产出；单图 CIO 失败不影响其他图"""
+        source = os.path.join(self.tmp, "multi_deep_input")
+        first = build(os.path.join(source, "a.dxf"))
+        build(os.path.join(source, "b.dxf"))
+        work = os.path.join(self.tmp, "multi_deep_work")
+        self._ok("run_pipeline.py", source, "--work", work,
+                 "--profile", "deep", "--quiet")
+        summary = load(os.path.join(work, "summary.json"))
+        self.assertEqual(summary["failed"], [])
+        self.assertFalse(any("仅处理首张" in w for w in summary["warnings"]))
+        for base in ("a", "b"):
+            for suffix in ("_分析数据.json", "_CIO.json", "_空间识别数据.json",
+                           "_CIO_工序识别数据.json", "_CIO_材料识别数据.json",
+                           "_CIO_材料行.json", "_CIO_审图结果.json"):
+                self.assertTrue(os.path.isfile(os.path.join(work, base + suffix)),
+                                base + suffix)
+
+        from run_pipeline import Ctx, deep_cio
+        bad = os.path.join(source, "bad.dxf")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("not a dxf")
+        isolated_work = os.path.join(self.tmp, "deep_failure_isolation")
+        os.makedirs(isolated_work, exist_ok=True)
+        ctx = Ctx(source, isolated_work)
+        ctx.inv = {"items": [{"path": first, "format": "dxf"},
+                             {"path": bad, "format": "dxf"}]}
+        result = deep_cio(ctx)
+        self.assertEqual(result["status"], "degraded")
+        statuses = sorted(item["status"] for item in result["data"]["items"])
+        self.assertEqual(statuses, ["failed", "ok"])
+        self.assertTrue(os.path.isfile(os.path.join(isolated_work, "a_CIO.json")))
+
+    def test_34_l3_l4_contract_validation(self):
+        """L3 清单编码可为 null；L4 标注计数与净用量明确区分"""
+        from cad_material import build_material_lines
+        from contracts import validate
+
+        bundle = load(os.path.join(self.pipeline_work, "quantity_lines.json"))
+        self.assertGreater(bundle["total"], 0)
+        for item in bundle["items"]:
+            self.assertEqual(validate(item, "quantity_line"), [])
+            self.assertIsNone(item["project_code"])
+            self.assertTrue(item["evidence"])
+
+        material = {"by_category": {"混凝土": {
+            "count": 1,
+            "specs": [{"spec": "C30", "count": 1}],
+            "items": [{"entity_id": "E1", "matched_text": "C30"}],
+        }}}
+        cio = {"project_meta": {"source_file": "sample.dxf"}}
+        lines = build_material_lines(material, cio)
+        self.assertEqual(lines["schema"], "tzp.material_lines/1.0")
+        self.assertEqual(lines["items"][0]["basis"], "COUNT")
+        self.assertEqual(lines["items"][0]["unit"], "个")
+        self.assertIn("不等同于材料净用量", lines["items"][0]["notes"][0])
+        self.assertEqual(validate(lines["items"][0], "material_line"), [])
+
+    def test_35_report_model_aggregates_multi_drawing_materials(self):
+        """统一报告模型保留逐图材料，并向 PPR 提供跨图汇总"""
+        from profile_extractor import load_work_sources
+        from report_model import load_report_model
+
+        work = os.path.join(self.tmp, "report_model_work")
+        os.makedirs(work, exist_ok=True)
+        for base, count in (("a", 1), ("b", 2)):
+            material = {
+                "schema": "tzp.material/1.0", "total_hits": count, "raw_hits": count,
+                "category_count": 1,
+                "by_category": {"混凝土": {
+                    "count": count, "specs": [{"spec": "C30", "count": count}],
+                    "items": [{"entity_id": base, "matched_text": "C30"}],
+                }},
+            }
+            with open(os.path.join(work, f"{base}_CIO_材料识别数据.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump(material, f, ensure_ascii=False)
+            with open(os.path.join(work, f"{base}_CIO_材料行.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump({"schema": "tzp.material_lines/1.0", "items": []}, f)
+
+        model = load_report_model(work)
+        self.assertEqual(model["schema"], "tzp.report_model/1.0")
+        self.assertEqual(sorted(model["materials_by_drawing"]), ["a", "b"])
+        self.assertEqual(model["materials"]["total_hits"], 3)
+        self.assertEqual(model["materials"]["by_category"]["混凝土"]["specs"][0]["count"], 3)
+        self.assertEqual(len(model["material_lines_by_drawing"]), 2)
+        sources = load_work_sources(work)
+        self.assertEqual(sources["materials"]["total_hits"], 3)
+        self.assertEqual(sources["report_model"]["schema"], "tzp.report_model/1.0")
+
+    def test_36_doc_renderers_consume_report_model(self):
+        """Word/Excel 深链报告通过同一模型适配层生成"""
+        from doc_report import build_excel_report, build_word_report
+        from openpyxl import load_workbook
+
+        material = {"total_hits": 1, "category_count": 1, "by_category": {
+            "混凝土": {"count": 1, "specs": [{"spec": "C30", "count": 1}], "items": []}
+        }}
+        pipeline = {"base": "sample", "data": {"material": material}}
+        word = os.path.join(self.tmp, "model_report.docx")
+        excel = os.path.join(self.tmp, "model_report.xlsx")
+        build_word_report(pipeline, word)
+        build_excel_report(pipeline, excel)
+        self.assertTrue(os.path.getsize(word) > 0)
+        wb = load_workbook(excel)
+        self.assertIn("材料清单", wb.sheetnames)
+        self.assertEqual(wb["材料清单"]["A2"].value, "混凝土")
+
+    def test_37_quantity_lines_do_not_truncate_anchors(self):
+        """同一标签链超过 10 个量算锚点时，L3 仍逐条完整生成"""
+        from build_label_chain import build_label_chains
+        from build_quantity_lines import build_quantity_lines
+
+        work = os.path.join(self.tmp, "anchors_work")
+        os.makedirs(work, exist_ok=True)
+        entries = [{"名称": f"墙面{i}", "数量": 1, "单位": "m²",
+                    "图层": "A-WALL", "规格": {}, "来源": ["a.dxf"], "证据": None}
+                   for i in range(12)]
+        wbs = {"schema": "tzp.wbs/1.0", "standard": "GB 50300-2013",
+               "divisions": {"建筑装饰装修": {"抹灰": {"一般抹灰": entries}}}}
+        with open(os.path.join(work, "wbs.json"), "w", encoding="utf-8") as f:
+            json.dump(wbs, f, ensure_ascii=False)
+        labels = build_label_chains(work)
+        with open(os.path.join(work, "label_chains.json"), "w", encoding="utf-8") as f:
+            json.dump(labels, f, ensure_ascii=False)
+        lines = build_quantity_lines(work)
+        self.assertEqual(len(labels["items"][0]["anchors"]), 12)
+        self.assertEqual(lines["total"], 12)
+        self.assertEqual(len({item["line_id"] for item in lines["items"]}), 12)
+
+    # ---- 图纸识别质量专项（漏看/错看）追加 7 条 ----
+
+    def test_38_bulge_polyline_area(self):
+        """带弧段（bulge）多段线按离散化求面积，不再把弧拉直"""
+        import ezdxf
+        from measure_dxf import entity_area
+
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        bulged = msp.add_lwpolyline(
+            [(0, 0), (1000, 0), (1000, 1000, 1.0), (0, 1000)],
+            format="xyb", close=True)
+        area = entity_area(bulged)
+        # 1000×1000 方形一条边换成半圆：面积变化量约为 π·500²/2
+        self.assertLess(abs(abs(area - 1_000_000) - math.pi * 500 ** 2 / 2), 1000,
+                        f"弧段面积偏差异常：{area}")
+        straight = msp.add_lwpolyline(
+            [(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True)
+        self.assertAlmostEqual(entity_area(straight), 1_000_000, places=3)
+
+    def test_39_hatch_hole_area(self):
+        """HATCH 内岛（洞口）从面积中扣除，不再把洞加进去"""
+        import ezdxf
+        from measure_dxf import entity_area
+
+        doc = ezdxf.new("R2010")
+        hatch = doc.modelspace().add_hatch()
+        hatch.paths.add_polyline_path(
+            [(0, 0), (10000, 0), (10000, 10000), (0, 10000)], is_closed=True)
+        hatch.paths.add_polyline_path(
+            [(4000, 4000), (6000, 4000), (6000, 6000), (4000, 6000)], is_closed=True)
+        self.assertAlmostEqual(entity_area(hatch), 96_000_000, delta=1000)
+
+    def test_40_block_internal_geometry_measured(self):
+        """MEASURABLE 层块内图元参与线长统计，块内图层 0 继承插入层"""
+        import ezdxf
+        from measure_dxf import measure_dxf
+
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        msp = doc.modelspace()
+        blk = doc.blocks.new("PIPE_SEG")
+        blk.add_line((0, 0), (10000, 0))
+        msp.add_blockref("PIPE_SEG", (0, 0), dxfattribs={"layer": "P-PIPE"})
+        msp.add_line((0, 5000), (10000, 5000), dxfattribs={"layer": "P-PIPE"})
+        path = os.path.join(self.tmp, "block_geometry.dxf")
+        doc.saveas(path)
+
+        data = measure_dxf(path)
+        pipe = next(r for r in data["length_table"] if r["layer"] == "P-PIPE")
+        self.assertEqual(pipe["total_length_m"], 20.0)
+        self.assertEqual(pipe["block_expanded_m"], 10.0)
+        self.assertEqual(data["block_expansion"]["entities_expanded"], 1)
+
+    def test_41_ellipse_length_and_area(self):
+        """椭圆参与线长统计；全椭圆计入面积，椭圆弧不计"""
+        import ezdxf
+        from measure_dxf import measure_dxf
+
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        msp = doc.modelspace()
+        msp.add_ellipse((0, 0), major_axis=(5000, 0, 0), ratio=0.5,
+                        dxfattribs={"layer": "A-WALL"})
+        msp.add_ellipse((0, 0), major_axis=(5000, 0, 0), ratio=0.5,
+                        start_param=0, end_param=math.pi / 2,
+                        dxfattribs={"layer": "A-WALL"})
+        path = os.path.join(self.tmp, "ellipse.dxf")
+        doc.saveas(path)
+
+        data = measure_dxf(path)
+        length = next(r for r in data["length_table"] if r["layer"] == "A-WALL")
+        self.assertGreater(length["total_length_m"], 24.0)
+        area = next(r for r in data["area_table"] if r["layer"] == "A-WALL")
+        self.assertAlmostEqual(area["total_area_m2"], round(math.pi * 5000 * 2500 / 1e6, 2),
+                               places=2, msg="仅全椭圆计入面积")
+
+    def test_42_catalog_compact_rows_and_out_of_catalog_fuzzy(self):
+        """紧凑目录不并行；单字专业前缀可识别；详图N 不误当图号；文件名按图名匹配"""
+        import ezdxf
+
+        from extract_catalog import DRAWING_NO_PATTERN, extract_catalog
+
+        self.assertIsNotNone(DRAWING_NO_PATTERN.fullmatch("水-1"))
+        self.assertIsNotNone(DRAWING_NO_PATTERN.fullmatch("建施-01"))
+        self.assertIsNone(DRAWING_NO_PATTERN.fullmatch("节点详图3"))
+
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        rows = [
+            (3060, ["图纸目录", "序号", "图号", "图名", "规格"]),
+            (3000, ["", "1", "水-1", "一层平面图", "1:100"]),
+            (2940, ["", "2", "电-1", "照明平面图", "1:100"]),
+            (2880, ["", "3", "建施-01", "门窗详图", "1:100"]),
+        ]
+        for y, cells in rows:
+            for x, text in zip((1000, 1600, 2200, 3000, 4000), cells):
+                if text:
+                    msp.add_text(text, height=60, dxfattribs={"insert": (x, y)})
+        path = os.path.join(self.tmp, "一层平面图.dxf")
+        doc.saveas(path)
+
+        catalog = extract_catalog(path)
+        self.assertEqual(catalog["total_sheets"], 3, "行距 60 的紧凑目录不得并行丢行")
+        self.assertEqual({e["图号"] for e in catalog["items"]},
+                         {"水-1", "电-1", "建施-01"})
+        self.assertEqual(catalog["out_of_catalog_files"], [],
+                         "文件名与图名一致时不应报目录外")
+
+    def test_43_data_gaps_reach_quantity_lines_and_reports(self):
+        """图层 0 图纸触发阻断提示，pending/缺口进入 L3、Excel 与 Markdown"""
+        import ezdxf
+
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        msp = doc.modelspace()
+        msp.add_line((0, 0), (3000, 0))
+        msp.add_line((0, 1000), (3000, 1000))
+        source = os.path.join(self.tmp, "layer0_input")
+        os.makedirs(source, exist_ok=True)
+        doc.saveas(os.path.join(source, "未分层.dxf"))
+
+        work = os.path.join(self.tmp, "layer0_work")
+        self._ok("run_pipeline.py", source, "--work", work,
+                 "--profile", "standard", "--quiet")
+        quantities = load(os.path.join(work, "quantities.json"))
+        self.assertTrue(quantities["alerts"], "未分层图纸应产生阻断级提示")
+        self.assertGreaterEqual(quantities["unclassified"]["ratio"], 1.0)
+
+        lines = load(os.path.join(work, "quantity_lines.json"))
+        self.assertTrue(lines.get("data_gaps"), "L3 必须携带量算缺口")
+
+        with open(os.path.join(work, "分析报告.md"), encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("数据缺口", report)
+
+        summary = load(os.path.join(work, "summary.json"))
+        self.assertTrue(any("未识别图层" in w for w in summary["warnings"]))
+
+    def test_44_nested_block_marked(self):
+        """嵌套块在 block_table 中标注子块，交人工确认构件拆分"""
+        import ezdxf
+        from measure_dxf import measure_dxf
+
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4
+        msp = doc.modelspace()
+        single = doc.blocks.new("单门")
+        single.add_line((0, 0), (0, 900))
+        double = doc.blocks.new("双门")
+        double.add_blockref("单门", (0, 0))
+        double.add_blockref("单门", (1000, 0))
+        msp.add_blockref("双门", (0, 0), dxfattribs={"layer": "A-DOOR"})
+        msp.add_blockref("单门", (0, 0), dxfattribs={"layer": "A-DOOR"})
+        path = os.path.join(self.tmp, "nested_block.dxf")
+        doc.saveas(path)
+
+        data = measure_dxf(path)
+        entry = next(b for b in data["block_table"] if b["block_name"] == "双门")
+        self.assertEqual(entry["nested"]["child_blocks"], {"单门": 2})
+        self.assertNotIn("nested", next(b for b in data["block_table"]
+                                        if b["block_name"] == "单门"))
 
 
 if __name__ == "__main__":

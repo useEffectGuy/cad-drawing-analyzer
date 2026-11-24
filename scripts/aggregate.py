@@ -12,7 +12,6 @@
 """
 from __future__ import annotations
 import argparse
-import json
 import os
 import sys
 from datetime import datetime
@@ -22,33 +21,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cad_common import Out, add_output_args, classify_layer  # noqa: E402
 from cad_common import xlsx_auto_width as _auto_width  # noqa: E402
 from cad_common import xlsx_header  # noqa: E402
+from report_model import load_report_model  # noqa: E402
 
 # 汇总表表头需要换行，保持改造前行为
 _style_header = partial(xlsx_header, wrap=True)
 
-
-def _load_json(path: str) -> dict:
-    if not os.path.isfile(path):
-        return {}
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def _load_catalog(work_dir: str) -> dict:
-    """优先使用补全专业字段的 catalog_classified.json。"""
-    classified = os.path.join(work_dir, "catalog_classified.json")
-    if os.path.isfile(classified):
-        return _load_json(classified)
-    return _load_json(os.path.join(work_dir, "catalog.json"))
 
 def generate_excel(work_dir: str, out_path: str):
     """生成汇总 Excel。"""
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, Border, Side
 
-    catalog = _load_catalog(work_dir)
-    quantities = _load_json(os.path.join(work_dir, "quantities.json"))
-    wbs = _load_json(os.path.join(work_dir, "wbs.json"))
+    model = load_report_model(work_dir)
+    catalog = model["catalog"]
+    quantities = model["quantities"]
+    wbs = model["wbs"]
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -169,6 +156,22 @@ def generate_excel(work_dir: str, out_path: str):
     for row in ws.iter_rows(min_row=ws.max_row - len(disc_blocks) + 1, max_row=ws.max_row):
         for cell in row:
             cell.border = border
+
+    # 数据缺口：量算阶段未计入几何的图元/待确认项必须出现在汇总表
+    gaps = list(quantities.get("pending") or [])
+    alerts = list(quantities.get("alerts") or [])
+    unclassified = quantities.get("unclassified") or {}
+    if gaps or alerts or unclassified.get("entity_count"):
+        ws.append([])
+        ws.append(["三、数据缺口（未计入量算，需人工确认）"])
+        ws.cell(row=ws.max_row, column=1).font = Font(bold=True, size=12, name="微软雅黑")
+        for alert in alerts:
+            ws.append([f"⚠️ {alert}"])
+        for item in gaps:
+            ws.append([f"- {item}"])
+        if unclassified.get("entity_count"):
+            ws.append([f"未识别图层图元：{unclassified['entity_count']} 个 / "
+                       f"图层 {unclassified.get('layers')}"])
     _auto_width(ws)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
@@ -177,9 +180,10 @@ def generate_excel(work_dir: str, out_path: str):
 
 def generate_report(work_dir: str, out_path: str) -> str:
     """生成 Markdown 分析报告。"""
-    catalog = _load_catalog(work_dir)
-    quantities = _load_json(os.path.join(work_dir, "quantities.json"))
-    wbs = _load_json(os.path.join(work_dir, "wbs.json"))
+    model = load_report_model(work_dir)
+    catalog = model["catalog"]
+    quantities = model["quantities"]
+    wbs = model["wbs"]
 
     lines = []
     lines.append("# 图纸分析报告")
@@ -241,8 +245,24 @@ def generate_report(work_dir: str, out_path: str) -> str:
                 lines.append(f"  - {subitem}：{len(entries)} 项")
         lines.append("")
 
-    # 五、结论与建议
-    lines.append("## 五、结论与建议")
+    # 五、数据缺口
+    gaps = list(quantities.get("pending") or [])
+    alerts = list(quantities.get("alerts") or [])
+    unclassified = quantities.get("unclassified") or {}
+    if gaps or alerts or unclassified.get("entity_count"):
+        lines.append("## 五、数据缺口（未计入量算）")
+        lines.append("")
+        for alert in alerts:
+            lines.append(f"- ⚠️ **{alert}**")
+        for item in gaps:
+            lines.append(f"- {item}")
+        if unclassified.get("entity_count"):
+            lines.append(f"- 未识别图层图元：{unclassified['entity_count']} 个；"
+                         f"图层 {unclassified.get('layers')}")
+        lines.append("")
+
+    # 六、结论与建议
+    lines.append("## 六、结论与建议")
     lines.append("")
     lines.append(f"本套图纸共 {catalog.get('total_sheets', 0)} 张，涉及 {len(disc_stats)} 个专业，"
                  f"识别构件 {s.get('block_total', 0)} 个，"
@@ -250,6 +270,9 @@ def generate_report(work_dir: str, out_path: str) -> str:
     if catalog.get("out_of_catalog_files"):
         lines.append(f"")
         lines.append(f"⚠️ 发现目录外文件：{catalog['out_of_catalog_files']}，建议核对是否漏登目录。")
+    if gaps or alerts:
+        lines.append(f"")
+        lines.append("⚠️ 本次量算存在数据缺口，汇总值为已识别部分，报价前需补齐或人工确认。")
     lines.append("")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)

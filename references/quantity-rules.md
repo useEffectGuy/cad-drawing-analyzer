@@ -11,10 +11,12 @@
 ### 图纸面积提取规则
 | 图元类型 | 面积计算方式 |
 |---|---|
-| 闭合 LWPOLYLINE | `e.area()` 取绝对值 |
-| HATCH | `e.area()` 取绝对值 |
+| 闭合 LWPOLYLINE / POLYLINE | 顶点鞋带公式取绝对值；含 bulge 时按 ezdxf 路径离散化（`arc_flattening_mm`）后求面积，不把弧段拉直 |
+| HATCH | 按环嵌套深度奇偶抵消：外环计入，内岛（洞口）扣除 |
 | CIRCLE | π × r² |
+| ELLIPSE | 全椭圆 πab；椭圆弧不构成闭合区域，不计面积 |
 | 闭合 SPLINE | 近似（顶点多边形面积） |
+| 块内闭合图元 | MEASURABLE 层 INSERT 展开后按上述规则计算，块内图层 0 继承插入层 |
 
 ### 面积单位换算
 - DXF 图纸默认单位为 mm，面积单位为 mm²
@@ -30,7 +32,8 @@
 | ARC | 半径 × 圆心角(弧度) |
 | CIRCLE | 2π × 半径（周长） |
 | SPLINE | `e.length()` |
-| ELLIPSE | `e.length()` |
+| ELLIPSE | 路径离散化后逐段求和（周长） |
+| 块内 LINE/POLYLINE/ARC/CIRCLE/ELLIPSE | MEASURABLE 层 INSERT 递归展开后按上述规则计算 |
 
 ### 长度单位换算
 - DXF 默认 mm，换算为 m：÷ 1000
@@ -46,7 +49,8 @@
 - **INSERT（块参照）**：数量 = 块参照实例数
 - **带属性块**：优先从 ATTRIB 提取型号规格，按规格分组计数
 - **无属性块**：按块名分组计数
-- **注意**：嵌套块（块内 INSERT）不重复计数，只计外层
+- **嵌套块**：计数只取外层 INSERT 实例，不重复计数；块内含子块时在 `block_table[].nested` 标注子块与叶子图元数，交人工确认构件是否被拆散
+- **块内几何**：MEASURABLE 层 INSERT 的块内图元会递归展开参与线长/面积，展开量在表行 `block_expanded_m` / `block_expanded_m2` 中单列
 
 ### 门窗计数
 - 门：按 M0921、M1021 等型号分组计数
@@ -86,3 +90,11 @@
 | 混凝土 | m³ | 需体积计算 |
 | 模板 | m² | 接触面积 |
 | 钢筋 | t | 长度×线密度÷1000 |
+
+## 六、缺量传导
+
+- `measure_dxf` 的 `pending`（未识别图层等）、`alerts`（未识别图层占比超
+  `pending.unclassified_block_ratio`，疑似未分层图纸）与 `unclassified` 统计，
+  由 `build_quantity_lines` 写入 `data_gaps`，并由 `aggregate` 输出到 Excel
+  「数据缺口」区和 Markdown「数据缺口」章节。
+- 汇总表中的数值仅代表已识别部分；存在 `data_gaps` 时，报价前必须补齐或人工确认。

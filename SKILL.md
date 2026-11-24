@@ -16,9 +16,9 @@ description: 图智通：DXF/DWG/PDF 图纸识别、目录与专业判定、工�
 输入（DXF / DWG / PDF / 目录）
   └─ scripts/run_pipeline.py          ← 唯一编排入口
        ├─ standard：inventory → normalize → catalog → classify
-       │              → measure / tables → wbs → aggregate
+       │              → measure / tables → wbs → labels → quantity_lines → aggregate
        └─ deep    ：inventory → normalize → inspect → cio
-                      → space → process → material → rules
+                      → space → process → material → rules（逐图执行，隔离单图失败）
 ```
 
 **默认先跑主链路**，然后只读 `work/summary.json`；阶段缺项或需单点复算时，再查单步命令。
@@ -27,8 +27,8 @@ description: 图智通：DXF/DWG/PDF 图纸识别、目录与专业判定、工�
 
 | 场景 | 命令 | 产出 |
 |---|---|---|
-| 读整套图 / 出工程量（默认） | `python scripts/run_pipeline.py <输入> --work work` | `summary.json`、`工程量汇总统计.xlsx`、`分析报告.md` |
-| 语义深链：CIO/空间/工序/材料/审图 | 同上 `--profile deep` | `<图名>_CIO.json`、`_空间识别数据.json`、`_工序识别数据.json`、`_材料识别数据.json`、`_审图结果.json` |
+| 读整套图 / 出工程量（默认） | `python scripts/run_pipeline.py <输入> --work work` | `summary.json`、`quantities.json`、`label_chains.json`、`quantity_lines.json`、Excel、Markdown |
+| 语义深链：CIO/空间/工序/材料/审图 | 同上 `--profile deep` | 每张 DXF 分别生成 CIO、空间、工序、材料、L4 材料行与审图产物；单图失败不阻断其他图 |
 | 两条链一次跑完 | 同上 `--profile all` | 以上全部 + `summary.json` |
 | 流水线顺带出报告包（L4） | 同上追加 `--with-report` | `work/report_bundle/`（报告 + 概况 + 缺项 + 工程量 CSV + manifest），并登记到 `summary.json` |
 | 断点续跑 / 强制重算 / 只跑指定阶段 | `--resume` / `--force` / `--only catalog,wbs` / `--skip tables` | 命中缓存的阶段显示 `skipped` |
@@ -47,10 +47,11 @@ description: 图智通：DXF/DWG/PDF 图纸识别、目录与专业判定、工�
 | 比例校准 / 图层角色 | `python scripts/unit_scale.py <图.dxf> --out work/scale.json`；`entity_pool.py <图.dxf>` |
 | PDF 表格 / 几何 | `python scripts/parse_tables.py <图.pdf> --out work/tables.json`；`measure_pdf.py <图.pdf> --out work/pdf_quantities.json` |
 | 分部分项 WBS | `python scripts/map_wbs.py work/quantities.json --catalog work/catalog_classified.json --out work/wbs.json` |
-| 语义标签链 | `python scripts/build_label_chain.py work --out work/label_chains.json` |
+| L2 语义标签链 | `python scripts/build_label_chain.py work --out work/label_chains.json` |
+| L3 可追溯工程量行 | `python scripts/build_quantity_lines.py work --out work/quantity_lines.json` |
 | 汇总出表 | `python scripts/aggregate.py work --out work/工程量汇总统计.xlsx --report work/分析报告.md` |
 | CIO 契约 | `python scripts/cad_cio.py <图.dxf> --out work/<图名>_CIO.json --validate` |
-| 空间 / 工序 / 材料 / 审图 | `cad_space.py`、`cad_process.py`、`cad_material.py`、`cad_rules.py`（入参均为 `<图名>_CIO.json --out work`） |
+| 空间 / 工序 / 材料 / 审图 | `cad_space.py <图.dxf> --out work`；`cad_process.py`、`cad_material.py`、`cad_rules.py` 使用 `<图名>_CIO.json --out work` |
 | 图谱问答 | `cad_graph.py build <CIO> --out work/graph.json`；`cad_graph.py query work/graph.json --ask "..."` |
 | 预览 / 对比 | `cad_render.py <图.dxf> --out preview.png`；`compare_revisions.py <旧.dxf> <新.dxf> --out work/diff.json` |
 | 单图快速分析 | `python scripts/cad_analyze.py <图.dxf> --out <目录> --excel` |
@@ -67,9 +68,7 @@ DWG 无转换器时 `cad_convert --detect` 会打印安装指引，不硬解析 
 | 缺项检查 | `python modules/project_profile_report/src/missing_item_checker.py work/project_profile.json --out work/missing_items.json` | 缺项与低置信度清单 |
 | 一键报告包 | `python modules/project_profile_report/src/report_assembler.py work --out work/report_bundle` | `project_report.md`、概况 JSON、缺项清单、工程量 CSV、manifest |
 
-该模块只读复用现有产物，不改工程量算法。开关位于 `modules/project_profile_report/config/module.yaml`
-的 `enable_project_profile_report`；关闭时不产生任何文件，主链路输出完全不变。主链路加 `--with-report`
-即在流水线末尾自动组装报告包；不带该参数时不会调用本模块。
+该模块通过 `scripts/report_model.py` 只读复用现有产物，不改工程量算法；多图材料保留 `materials_by_drawing` 原始边界，并在 `materials` 中汇总，不会用后一张图覆盖前一张图。开关位于 `modules/project_profile_report/config/module.yaml` 的 `enable_project_profile_report`；关闭时不产生报告文件。主链路加 `--with-report` 才在末尾自动组装报告包。
 
 ## 三、中间产物目录（每次任务在 workspace 生成）
 
@@ -77,13 +76,17 @@ DWG 无转换器时 `cad_convert --detect` 会打印安装指引，不硬解析 
 work/
 ├── inventory.json / catalog.json / catalog_classified.json
 ├── normalized/*.dxf
-├── quantities.json / tables.json / pdf_quantities.json / wbs.json
-├── label_chains.json                 # L2 四级标签链（可选，build_label_chain.py 生成）
-├── <图名>_CIO.json、_空间识别数据.json、_工序识别数据.json、_材料识别数据.json、_审图结果.json
+├── quantities.json                 # DXF/PDF 统一工程量汇总视图
+├── tables.json / pdf_quantities.json / wbs.json
+├── label_chains.json               # standard 默认生成的 L2 四级标签链
+├── quantity_lines.json             # standard 默认生成的 L3 可追溯工程量行
+├── <图名>_CIO.json、<图名>_空间识别数据.json
+├── <图名>_CIO_工序识别数据.json、<图名>_CIO_材料识别数据.json
+├── <图名>_CIO_材料行.json、<图名>_CIO_审图结果.json
 ├── 工程量汇总统计.xlsx / 分析报告.md
 ├── report_bundle/            # 可选：--with-report 生成的报告包（5 件）
 ├── summary.json              # 阶段状态 + 计数 + 交付物清单
-└── .pipeline/manifest.json   # 输入/脚本指纹，--resume 用
+└── .pipeline/manifest.json         # 输入与完整运行时签名，--resume 用
 ```
 
 ## 四、关键设计决策
@@ -94,7 +97,7 @@ work/
 ### 2. PDF 双通道读取
 - **矢量 PDF**：pdfplumber 直接提取文字/线条/表格，精度最高
 - **扫描 PDF**：渲染成高清切片图 → 视觉模型读图，低置信度字段标注"待人工核对"，不得当作确定数据汇总
-- **矢量几何量算**：pdfplumber 读取 `page.lines / page.rects / page.curves`，统计线条长度、矩形面积与图元数量；图纸比例用 `--scale` 换算（1:100 传 100），扫描页自动跳过并标记
+- **矢量几何量算**：pdfplumber 读取 `page.lines / page.rects / page.curves`；主流水线用 `--pdf-scale` 换算（1:100 传 100），扫描页自动跳过并标记。PDF 行保留来源文件、页码和比例，与 DXF 共同进入 `quantities.json`、WBS、L2/L3 和各报告；`pdf_quantities.json` 仅保存原始页级结果
 - **混合文件**逐张判定，逐张选通道
 
 ### 3. 分部分项划分依据
@@ -102,6 +105,22 @@ GB 50300-2013 附录 B 十大分部为主线。映射数据在 `rules/gb50300_ma
 
 ### 4. 专业覆盖
 五个核心专业：**建筑、结构、给排水、暖通、电气**；扩展专业 **智能建筑、建筑节能、电梯、消防** 的指引已补齐（`references/disciplines/`），消防另有专项规则库 `rules/fire_rules.yaml`。每个专业独立指引文件，按需加载。
+
+### 5. 契约与缓存
+- L0 图元/图纸索引、L1 感知、L2 标签链、L3 工程量行、L4 材料行分层校验；CIO 是 deep 的图元语义输入。
+- 无权威 GB/T 50500 映射时 `project_code=null`；材料 `COUNT` 仅表示标注次数，净用量必须另有配合比、密度或理论重量依据。
+- `--resume` 签名覆盖输入、全部运行时代码、配置、规则、知识库、Schema、可插拔模块和依赖文件，避免代码或规则变化后误用旧产物。
+
+### 6. 多图与报告模型
+- deep 六阶段逐张 DXF 执行，产物按图名隔离；多图阶段记录每张图状态，部分成功为 `degraded`。
+- `report_model.py` 输出 `tzp.report_model/1.0`，standard Excel/Markdown、单图 Word/PDF/Excel 和 PPR 均通过该模型或适配器取数。
+- 报告模型同时保留 `materials_by_drawing`、`material_lines_by_drawing` 与跨图 `materials` 汇总，材料证据不跨图覆盖。
+
+### 7. 几何量算口径
+- 带 bulge 的 LWPOLYLINE/POLYLINE 用 `ezdxf.path` 离散化后求面积，不把弧段拉直；HATCH 按环嵌套深度奇偶抵消，内岛（洞口）扣除；CIRCLE/ELLIPSE 计入线长，圆与全椭圆计入面积。
+- MEASURABLE 层 INSERT 的块内图元递归展开参与线长/面积，深度上限 `geometry.block_expand_max_depth`；块内图层 0 继承插入层，展开量在 `block_expanded_m` / `block_expanded_m2` 单列。
+- 嵌套块计数仍只取外层实例，但 `block_table[].nested` 标注子块与叶子图元数，提示构件可能被拆散。
+- 未识别图层占比超 `pending.unclassified_block_ratio` 时输出阻断级 `alerts`，并随 `pending` 进入 L3 `data_gaps` 与汇总表「数据缺口」区。
 
 ## 五、参考文档索引
 
@@ -132,6 +151,7 @@ GB 50300-2013 附录 B 十大分部为主线。映射数据在 `rules/gb50300_ma
 | `config/disciplines.yaml` | 改专业注册、验收体系与清单专业归属 |
 | `modules/project_profile_report/config/*.yaml` | 改 PPR 概况字段、专业扩展字段、报告章节与模块开关 |
 | `scripts/contracts.py` | 统一加载/校验/版本戳入口；`--check` 做全量契约自检 |
+| `scripts/report_model.py` | 调整报告数据装载、逐图 deep 产物或跨图材料汇总 |
 | `knowledge/layer_standards/base.yaml` | 改图层角色判定（MEASURABLE/FRAME/ANNOTATION…） |
 | `rules/discipline_dict.yaml` | 改专业词典与图层关键词 |
 | `rules/gb50300_map.yaml` | 改 WBS 映射表 |

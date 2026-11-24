@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://tuzhitong.local/schemas/material_line.schema.json",
   "title": "MaterialLine（材料行）",
-  "description": "L4 材料汇总行。配合比口径与经验密度口径并列输出，便于造价复核选择，不得只留一条。",
+  "description": "L4 材料行。图纸直接标注使用 COUNT 口径；材料净用量必须另有配合比、密度或理论重量等换算依据，不得由标注次数推算。",
   "type": "object",
   "required": ["material", "spec", "unit", "quantity", "derivation_path", "source_level"],
   "additionalProperties": true,
@@ -10,8 +10,8 @@
     "material": {
       "type": "string",
       "enum": [
-        "钢筋", "水泥", "砂", "石", "混凝土", "砂浆", "砌体",
-        "管材", "阀门", "管件", "电缆", "桥架", "设备",
+        "钢筋", "钢材", "水泥", "砂", "石", "混凝土", "砂浆", "砌体",
+        "管材", "阀门", "管件", "电缆", "桥架", "设备", "装饰",
         "苗木", "草皮", "模板", "保温材料", "防水材料", "其他"
       ]
     },

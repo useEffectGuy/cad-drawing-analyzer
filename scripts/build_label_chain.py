@@ -123,8 +123,12 @@ def build_label_chains(work_dir: str) -> dict:
                             "name": e.get("名称", ""),
                             "unit": e.get("单位", ""),
                             "quantity": e.get("数量", 0),
+                            "layer": _layer_of(e),
+                            "spec": e.get("规格"),
+                            "sources": e.get("来源") or [],
+                            "evidence": e.get("证据"),
                         }
-                        for e in entries[:10]
+                        for e in entries
                     ],
                 })
 

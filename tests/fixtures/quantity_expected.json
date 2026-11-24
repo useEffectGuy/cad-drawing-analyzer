@@ -13,8 +13,8 @@
     "summary": {
       "block_types": 4,
       "block_total": 11,
-      "length_layers": 3,
-      "area_layers": 1
+      "length_layers": 6,
+      "area_layers": 4
     },
     "block_counts": {
       "KZ1": 4,
@@ -25,10 +25,16 @@
     "layer_length_m": {
       "A-WALL": 31.0,
       "S-BEAM": 13.0,
-      "P-PIPE": 8.0
+      "P-PIPE": 8.0,
+      "S-COLUMN": 8.0,
+      "A-DOOR": 19.36,
+      "L-PLANT": 22.62
     },
     "layer_area_m2": {
-      "A-WALL": 40.0
+      "A-WALL": 40.0,
+      "S-COLUMN": 1.0,
+      "A-DOOR": 4.92,
+      "L-PLANT": 13.57
     },
     "excluded_layers": ["A-FRAME"],
     "layer_roles": {

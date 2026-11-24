@@ -4,20 +4,17 @@
 
 ## 一句话介绍
 把 CAD 图纸（DXF）变成**标准化、可推理**的工程数据，自动提取**专业归属、部位/空间、工序类型、材料信息**四大工程语义要素。
-## 本次更新（2026.10.26-v2 重构）
-- **唯一编排入口** `run_pipeline.py`：`standard`（清点→目录→专业→算量/表格→WBS→汇总）与 `deep`（CIO→空间→工序→材料→审图）两条链，支持 `--resume` / `--force` / `--only` / `--skip`，产出 `summary.json` 作为 LLM 唯一读取入口。
-- **公共基础设施** `cad_common.py`：DXF 工具函数、YAML 加载、Excel 样式收敛到一处，删除 20+ 脚本中的重复实现。
-- **规则数据外置**：新增 `rules/discipline_dict.yaml`（专业词典唯一来源）与 `rules/gb50300_map.yaml`（WBS 映射唯一来源），代码只查表，不再与文档双源漂移。
-- **PDF 矢量几何量算**：新增 `measure_pdf.py`，统计线条长度、矩形面积与图元数量，产物 `pdf_quantities.json`；`parse_tables.py --geometry` 可一并产出，且 `tables.json` 既有结构不变。
-- **专业覆盖补齐**：新增智能建筑、建筑节能、电梯、消防 4 篇专业指引，以及消防专项规则库 `rules/fire_rules.yaml`（6 条规则）。
-- **冒烟测试**：`tests/smoke_test.py`（29 条端到端断言）与测试用 DXF 生成器，`python tests/smoke_test.py` 即可运行，无需 pytest。
-## Phase 4：L4 报告交付闭环（范围与验收）
-- **范围**：`scripts/run_pipeline.py` 新增可选 `--with-report`；流水线结束后调用 PPR `report_assembler`，报告包写入 `<work>/report_bundle/`，并在 `summary.json` 的 `deliverables.report_bundle` 与 `report_bundle` 字段登记。
-- **默认不变**：不带 `--with-report` 时不调用 PPR、不产生任何新文件，既有交付物与流水线行为完全不变。
-- **开关优先**：`modules/project_profile_report/config/module.yaml` 的 `enable_project_profile_report: false` 时跳过组装，`summary.json` 记录跳过原因，不报错。
-- **失败不静默**：报告组装异常写入 `summary.warnings`，`report_bundle.status=failed`，并计入 `failed`（退出码 1）。
-- **约束**：不新增全局配置、不引入 docx/pdf 新依赖、不改工程量算法。
-- **验收**：新增 2 条冒烟断言（带 flag 生成 5 件报告包并登记；不带 flag 无报告包且既有交付物不变）；全量冒烟与 `python scripts/contracts.py --check` 通过。
+## 当前架构与修复
+- **唯一编排入口** `run_pipeline.py`：`standard`（清点→目录→专业→量算/表格→WBS→L2 标签链→L3 工程量行→汇总）与 `deep`（CIO→空间→工序→材料→审图）两条链，支持 `--resume` / `--force` / `--only` / `--skip`，产出 `summary.json` 作为 LLM 唯一读取入口。
+- **统一 DXF/PDF 工程量**：PDF 矢量几何经适配后进入 `quantities.json`，继续流入 WBS、L2/L3、Excel、Markdown 和 PPR；`pdf_quantities.json` 保留原始页级结果，来源文件、页码与比例随证据下传。
+- **完整断点缓存签名**：输入文件之外，运行时代码、配置、规则、知识库、Schema、可插拔模块和 `requirements.txt` 的内容变化都会使缓存失效。
+- **L0→L4 数据契约**：standard 默认生成 `label_chains.json` 与 `quantity_lines.json`；无权威 GB/T 50500 映射时清单编码为 `null`。材料行使用 `COUNT` 表示文字标注次数，不冒充材料净用量。
+- **deep 多图隔离**：六个 deep 阶段逐张 DXF 执行并分别落盘，单图失败不会中断其他图；单图 `run_deep()` 接口保持兼容。
+- **统一报告模型**：`report_model.py` 以 `tzp.report_model/1.0` 装载 standard 与逐图 deep 产物，Excel、Markdown、Word/PDF 和 PPR 复用同一数据入口；多图材料同时保留逐图证据与跨图汇总。
+- **PPR 可选交付**：追加 `--with-report` 才生成 `<work>/report_bundle/` 五件报告包；模块关闭时记录跳过原因，组装失败会写入 `summary.warnings` 并计入 `failed`。
+- **几何量算口径**：带 bulge 的弧段多段线按离散化求面积；HATCH 内岛（洞口）扣除；MEASURABLE 层块内图元递归展开参与线长/面积；椭圆计入线长、全椭圆计入面积；嵌套块在 `block_table.nested` 标注。
+- **缺量不静默**：`pending` / `alerts` / `unclassified` 从量算一直传到 L3 `data_gaps`、Excel「数据缺口」区和 Markdown 报告；未识别图层占比超阈值时输出阻断级提示。
+- **回归测试**：`tests/smoke_test.py` 现有 44 条端到端测试，覆盖统一量算、缓存签名、契约、多图失败隔离、报告模型与几何量算修正，无需 pytest。
 ## 系统架构
 ```
 DXF 图纸
@@ -31,7 +28,7 @@ DXF 图纸
 ### 编排与基础设施
 | 模块 | 能力 |
 |---|---|
-| `run_pipeline.py` | 唯一编排入口：`standard` / `deep` / `all` 三种 profile，断点续跑，输出 `summary.json` |
+| `run_pipeline.py` | 唯一编排入口：`standard` / `deep` / `all`，完整缓存签名；deep 逐图执行并隔离失败 |
 | `cad_common.py` | 公共基础设施：DXF 属性读取、YAML 加载、专业词典查询、Excel 样式 |
 ### 解析与算量
 | 模块 | 能力 |
@@ -39,14 +36,16 @@ DXF 图纸
 | `inspect_dxf.py` | 输入清点（文件数、格式、图层、图框概览） |
 | `extract_catalog.py` | 图纸目录表结构化提取 |
 | `classify_discipline.py` | 按图号/图名/图层关键词判定专业 |
-| `measure_dxf.py` | DXF 几何算量（线长、面积、图块计数；按图层角色过滤 + 比例校准） |
+| `measure_dxf.py` | DXF 几何算量（线长、面积、图块计数；弧段/HATCH 洞口/椭圆口径修正；块内几何展开；按图层角色过滤 + 比例校准） |
 | `entity_pool.py` | 唯一 DXF 图元读取入口，按 MEASURABLE/FRAME/ANNOTATION… 解析图层角色 |
 | `unit_scale.py` | 图纸比例三级校准（$INSUNITS → 图签比例 → 图框/纸幅推断） |
-| `parse_tables.py` | PDF 表格提取（可选 `--geometry` 同步几何量算） |
-| `measure_pdf.py` | 矢量 PDF 长度/面积/计数，输出 `pdf_quantities.json` |
-| `map_wbs.py` | GB 50300 分部分项划分，映射表来自 `rules/gb50300_map.yaml` |
-| `build_label_chain.py` | L2 四级标签链：WBS + 专业 → 专业/单位工程/分部/分项，逐条契约校验 |
-| `aggregate.py` | 汇总出 Excel（分专业 sheet + 总表）与分析报告 |
+| `parse_tables.py` | PDF 表格提取；主流水线中表格与几何量算分阶段执行 |
+| `measure_pdf.py` | 矢量 PDF 长度/面积/计数；原始结果写入 `pdf_quantities.json`，适配后并入 `quantities.json` |
+| `map_wbs.py` | GB 50300 分部分项划分，并下传 DXF/PDF 来源与页码证据 |
+| `build_label_chain.py` | L2 四级标签链：专业/单位工程/分部/分项，保留全部量算锚点并逐条校验 |
+| `build_quantity_lines.py` | L3 可追溯工程量行；无权威清单编码时保留 `null` 并标记复核 |
+| `report_model.py` | 统一装载 standard/deep 产物、逐图材料与跨图材料汇总 |
+| `aggregate.py` | 从统一报告模型生成 Excel（分专业 sheet + 总表）与 Markdown |
 ### 基础能力
 | 模块 | 能力 |
 |---|---|
@@ -60,17 +59,17 @@ DXF 图纸
 ### 可选模块（可插拔，默认开关控制）
 | 模块 | 能力 |
 |---|---|
-| `modules/project_profile_report/` | PPR 项目概况与报告生成：从图签/总说明抽取概况（带来源与置信度），组装含概况、工程量、缺项、附录的完整报告；只读复用现有产物，不重算工程量 |
+| `modules/project_profile_report/` | PPR 项目概况与报告生成：复用统一报告模型，保留逐图材料并跨图汇总；只读，不重算或覆盖工程量 |
 ### 识别引擎
 | 模块 | 能力 |
 |---|---|
 | `cad_space.py` | 📋 图框检测（图幅规格+比例+图签）、🏠 封闭区域识别（房间）、🔗 构件空间归属、📐 标高识别 |
 | `cad_process.py` | 🔨 工序识别（构件→工序映射 + 施工顺序推理） |
-| `cad_material.py` | 🧱 材料识别（8 大类材料提取 + Excel 清单） |
+| `cad_material.py` | 材料标注提取 + Excel 清单 + L4 `COUNT` 材料行；标注次数不等同净用量 |
 ### 文档交付
 | 模块 | 能力 |
 |---|---|
-| `doc_report.py` | 一键流水线：解析→CIO→空间→工序→材料→审图，产出 Word + PDF + Excel 全套报告 |
+| `doc_report.py` | 单图 deep 流水线；Word、PDF、Excel 通过统一报告模型适配层生成 |
 | `doc_word.py` | Word 文档工具箱（创建/读取/编辑/转 PDF，符合 GB/T 44720-2024 排版） |
 | `doc_table.py` | Excel 表格工具箱（增删改查、CSV 互转、多工作表） |
 | `doc_convert.py` | Excel ↔ Word ↔ Markdown ↔ CSV ↔ JSON 格式互转 |
@@ -146,6 +145,8 @@ cad-drawing-analyzer/
 │   ├── measure_pdf.py            # PDF 矢量几何量算
 │   ├── map_wbs.py                # GB 50300 分部分项映射
 │   ├── build_label_chain.py      # L2 四级标签链（专业/单位工程/分部/分项）
+│   ├── build_quantity_lines.py   # L3 可追溯工程量行
+│   ├── report_model.py           # standard/deep 统一报告数据模型
 │   ├── aggregate.py              # 汇总出 Excel / Markdown
 │   ├── cad_inspect.py            # 基础解析与统计
 │   ├── cad_analyze.py            # 智能分析
@@ -202,7 +203,7 @@ cad-drawing-analyzer/
 │       ├── templates/            # report_template.md
 │       └── tests/sample_cases/   # 示例用例（catalog / quantities / wbs / texts）
 └── tests/
-    ├── smoke_test.py             # 29 条端到端冒烟断言
+    ├── smoke_test.py             # 44 条端到端冒烟测试
     └── fixtures/
         ├── make_mini_dxf.py      # 基础测试 DXF 生成器
         ├── make_quantity_dxf.py  # 工程量测试图生成器（1:100 图框/墙/门窗/梁筋/苗木）
@@ -223,6 +224,6 @@ cad-drawing-analyzer/
 ### 测试三：建筑平面图
 - ✅ 识别 6 樘窗、4 樘门，提取门编号和宽度
 ### 回归验证
-- 29 条端到端断言全部通过 ✅
-- `python tests/smoke_test.py -v`：29 条冒烟断言全部通过 ✅（清点 / 转换探测 / 目录 / 专业 / 算量 / WBS / Excel / 流水线 / 深链 / resume / quiet / PDF 量算 / YAML 缺失 / 文档一致性 / 工程量金标准 / 契约自检 / 版本戳 / 配置语义 / 契约校验 / 面积引擎 / 比例校准 / 图层角色 / 未识别图层 / 概况抽取 / 报告打包 / 模块开关 / 标签链 / 报告交付 / 默认不变）
-- `python scripts/contracts.py --check`：7 份 Schema + 4 份配置全量自检通过 ✅
+- `python tests/smoke_test.py -v`：44 条测试，覆盖清点、目录、专业、DXF/PDF/混合量算、WBS、L2/L3/L4、Excel、deep 多图与失败隔离、缓存签名、统一报告模型、PPR、Word/Excel 渲染，以及弧段面积、HATCH 洞口、块内几何、椭圆、嵌套块与缺量传导。
+- `python scripts/contracts.py --check`：校验 7 份正式 Schema 与 4 份配置，并检查跨配置一致性。
+- 修改代码、规则、配置或 Schema 后，应重新执行以上两项；测试通过状态以当次实际输出为准。

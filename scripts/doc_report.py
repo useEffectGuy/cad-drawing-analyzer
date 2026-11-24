@@ -25,12 +25,15 @@ from datetime import datetime
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 from run_pipeline import run_deep  # noqa: E402
+from report_model import report_model_from_deep  # noqa: E402
 # ---------------------------------------------------------------- Word 报告
 def build_word_report(pipeline: dict, out_path: str) -> str:
     """把流水线结果组织成规范 Word 报告。"""
     sys.path.insert(0, SCRIPT_DIR)
     from doc_word import create_doc
-    d = pipeline["data"]
+    model = report_model_from_deep(pipeline)
+    drawings = model["drawings"]
+    d = drawings[0] if drawings else {}
     base = pipeline["base"]
     sections = []
     tables = []
@@ -153,7 +156,9 @@ def build_excel_report(pipeline: dict, out_path: str) -> str:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
-    d = pipeline["data"]
+    model = report_model_from_deep(pipeline)
+    drawings = model["drawings"]
+    d = drawings[0] if drawings else {}
     wb = Workbook()
     hf = Font(bold=True, color="FFFFFF", size=11)
     hfill = PatternFill("solid", fgColor="1F4E79")

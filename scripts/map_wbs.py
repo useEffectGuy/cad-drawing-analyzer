@@ -64,6 +64,14 @@ def map_quantity_to_wbs(item: dict, discipline: str = "") -> dict:
     item["wbs"] = matched
     return item
 
+def _trace_fields(item: dict, quantities: dict) -> dict:
+    """把量算来源随 WBS 条目继续下传，供 L3 工程量行建立证据。"""
+    sources = list(item.get("sources") or [])
+    if not sources and quantities.get("file"):
+        sources = [quantities["file"]]
+    return {"来源": sources, "证据": item.get("evidence")}
+
+
 def build_wbs_tree(quantities: dict, catalog: dict = None) -> dict:
     """构建分部分项划分树。"""
     # 获取专业信息
@@ -89,6 +97,7 @@ def build_wbs_tree(quantities: dict, catalog: dict = None) -> dict:
             "单位": item.get("unit", "个"),
             "规格": item.get("specs", {}),
             "图层": item.get("layers", {}),
+            **_trace_fields(item, quantities),
         })
 
     # 处理 length_table（管线类）
@@ -107,6 +116,7 @@ def build_wbs_tree(quantities: dict, catalog: dict = None) -> dict:
             "数量": item.get("total_length_m", 0),
             "单位": "m",
             "图层": layer,
+            **_trace_fields(item, quantities),
         })
 
     # 处理 area_table（面积类）
@@ -122,6 +132,7 @@ def build_wbs_tree(quantities: dict, catalog: dict = None) -> dict:
             "数量": item.get("total_area_m2", 0),
             "单位": "m²",
             "图层": layer,
+            **_trace_fields(item, quantities),
         })
 
     return {
