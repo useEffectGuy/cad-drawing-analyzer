@@ -24,7 +24,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 # ---------------------------------------------------------------- 工具探测
 def _find_oda_converter() -> str | None:
     """探测 ODA File Converter（跨平台，最可靠的 DWG→DXF 工具）。"""

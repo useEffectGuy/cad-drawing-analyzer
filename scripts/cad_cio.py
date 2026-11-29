@@ -28,8 +28,6 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cad_common import (  # noqa: E402
-    Out,
-    add_output_args,
     dxf_attr as _dxf_attr,
     ensure_dxf_input as _ensure_dxf_input,
     normalize as _norm,

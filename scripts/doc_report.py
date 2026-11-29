@@ -18,7 +18,6 @@ CAD 报告生成器 —— 把图纸分析结果一键生成正式 Word 报告 /
 """
 from __future__ import annotations
 import argparse
-import json
 import os
 import sys
 from datetime import datetime

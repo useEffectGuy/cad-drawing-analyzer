@@ -39,7 +39,6 @@ try:
     from docx import Document
     from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
-    from docx.enum.section import WD_SECTION
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
 except ImportError:
@@ -338,12 +337,13 @@ def doc_to_pdf(docx_path: str, pdf_path: str):
         from reportlab.pdfbase.ttfonts import TTFont
     except ImportError:
         raise RuntimeError("PDF 导出需要 reportlab，请执行: pip install reportlab")
-    # 注册中文字体
+    # 注册中文字体（Windows 字体目录可用 GONGBI_FONT_DIR 覆盖）
     font_name = "Helvetica"
+    font_dir = os.environ.get("GONGBI_FONT_DIR", r"C:\Windows\Fonts")
     font_candidates = [
-        (r"C:\Windows\Fonts\msyh.ttc", "MSYaHei"),
-        (r"C:\Windows\Fonts\simsun.ttc", "SimSun"),
-        (r"C:\Windows\Fonts\simhei.ttf", "SimHei"),
+        (os.path.join(font_dir, "msyh.ttc"), "MSYaHei"),
+        (os.path.join(font_dir, "simsun.ttc"), "SimSun"),
+        (os.path.join(font_dir, "simhei.ttf"), "SimHei"),
         ("/System/Library/Fonts/PingFang.ttc", "PingFang"),
         ("/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", "NotoSansSC"),
     ]
