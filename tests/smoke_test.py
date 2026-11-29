@@ -638,6 +638,11 @@ class SmokeTest(unittest.TestCase):
         quantities = load(os.path.join(work, "quantities.json"))
         rows = quantities["length_table"] + quantities["area_table"]
         self.assertTrue(rows)
+        # 单 PDF 分支必须与 DXF/合并分支同构：缺口字段与来源摘要不得缺失
+        for key in ("source_summary", "block_expansion", "pending", "alerts"):
+            self.assertIn(key, quantities)
+        self.assertEqual(quantities["pending"], [])
+        self.assertEqual(quantities["alerts"], [])
         self.assertTrue(all(row.get("source") == "PDF_VECTOR" for row in rows))
         self.assertTrue(all(row.get("evidence", {}).get("pages") for row in rows))
         self.assertGreater(load(os.path.join(work, "wbs.json"))["division_count"], 0)

@@ -328,7 +328,10 @@ def _pdf_quantity_items(pdf_data: dict) -> list:
         items.append({
             "schema": "tzp.quantities/1.0",
             "file": os.path.basename(source_file),
+            "source_summary": {"files": 1},
             "block_table": [], "length_table": length_table, "area_table": area_table,
+            "block_expansion": {"entities_expanded": 0},
+            "pending": [], "alerts": [],
             "summary": {
                 "block_types": 0, "block_total": 0,
                 "length_layers": len(length_table), "area_layers": len(area_table),
@@ -452,6 +455,14 @@ def stage_measure(ctx: Ctx) -> dict:
             "totals": pdf_data.get("totals") or {},
             "errors": pdf_data.get("errors") or [],
         }
+        # PDF 侧的缺口必须进入 pending，不能只停留在 summary.warnings
+        pdf_gaps = []
+        scanned = pdf_data.get("totals", {}).get("scanned_pages", 0)
+        if scanned:
+            pdf_gaps.append(f"{scanned} 页为扫描件，PDF 几何量算跳过，需视觉识别补量")
+        pdf_gaps.extend(f"PDF 量算失败：{err}" for err in pdf_data.get("errors") or [])
+        if pdf_gaps:
+            merged["pending"] = list(merged.get("pending") or []) + pdf_gaps
     for alert in merged.get("alerts") or []:
         warns.append(_warn(alert))
     path = os.path.join(ctx.work, "quantities.json")
